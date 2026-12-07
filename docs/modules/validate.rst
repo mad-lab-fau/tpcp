@@ -61,23 +61,29 @@ The :doc:`scoring aliases <types>` describe score functions, aggregator return v
 Async scoring
 -------------
 
-``tpcp.aio.validate.Scorer`` submits one worker task per datapoint. It calls the
-score function with an independent pipeline clone, then runs callbacks and
-aggregation on the coordinator in dataset order. The async validate function
-returns the same score fields and group labels as synchronous validation.
+``tpcp.aio.validate.Scorer`` calls the score function with an independent
+pipeline clone, then runs callbacks and aggregation on the coordinator in
+dataset order. Synchronous score functions on synchronous pipelines run in
+worker processes. An async score function runs on the coordinator and can await
+the pipeline's actions. Its child tasks use the same pool.
 
 .. code-block:: python
 
-    from tpcp.aio import execution_context
+    from tpcp.aio import Pool
     from tpcp.aio.validate import Scorer, validate
 
-    async def evaluate(pipeline, dataset, score_one):
-        async with execution_context(n_jobs=4):
-            scorer = Scorer(score_one, progress_bar=False)
-            return await validate(pipeline, dataset, scoring=scorer)
+    async def evaluate(pipeline, dataset, score_result):
+        async def score_one(candidate, datapoint):
+            fitted = await candidate.safe_run(datapoint)
+            return score_result(fitted, datapoint)
 
-Built-in scorers and search objectives call synchronous score functions with
-synchronous pipelines. See :doc:`algorithm_and_pipeline` for native async
+        async with Pool(n_jobs=4):
+            return await validate(pipeline, dataset, scoring=Scorer(score_one))
+
+The async validate function returns the same score fields and group labels as
+synchronous validation. Search objectives that evaluate candidates within a
+worker, such as GridSearchCV and OptunaSearch, still require synchronous score
+functions and pipelines. See :doc:`algorithm_and_pipeline` for native async
 pipeline actions.
 
 .. autosummary::

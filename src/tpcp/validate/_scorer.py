@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable
+from contextlib import contextmanager
 from functools import partial
 from typing import (
     TYPE_CHECKING,
@@ -376,15 +377,15 @@ def _aggregate_scores(scorer, pipeline, dataset, scores):
     return agg_scores, raw_scores
 
 
-def _score_datapoint(score_func, pipeline, i, d):
+@contextmanager
+def _datapoint_scoring_context(i, d):
     group_label = None
     group_label_available = False
     try:
-        # We need to clone here again, to make sure that the run for each data point is truly independent.
         group_label = d.group_label
         group_label_available = True
         with warning_error_context("datapoint", {"index": i, "group_label": group_label}):
-            score = score_func(pipeline.clone(), d)
+            yield
     except Exception as e:
         group_label_display = "<unavailable>"
         if group_label_available:
@@ -396,7 +397,11 @@ def _score_datapoint(score_func, pipeline, i, d):
             f"Scorer failed while scoring datapoint {i} ({group_label_display}). "
             "Handle expected error cases inside the scoring function."
         ) from e
-    return i, score
+
+
+def _score_datapoint(score_func, pipeline, i, d):
+    with _datapoint_scoring_context(i, d):
+        return i, score_func(pipeline.clone(), d)
 
 
 class Scorer(_Scorer[PipelineT, DatasetT]):

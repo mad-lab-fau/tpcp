@@ -1071,3 +1071,69 @@ def test_cv_replays_checkpointed_outer_folds(tmp_path):
             assert original.gs_results_["data_labels"] == restored.gs_results_["data_labels"]
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_validate_native_async_pipeline(configured):
+    """Async scoring can await pipeline leaves and retains ordered scoring."""
+    from tpcp.aio import Pipeline, Task
+    from tpcp.aio.validate import Scorer as AsyncScorer
+    from tpcp.aio.validate import validate
+
+    class Prediction(Pipeline):
+        def run(self, datapoint):
+            return self.action(self._predict, datapoint)
+
+        async def _predict(self, datapoint):
+            self.prediction_ = await Task(abs, name="predict")(datapoint.group_label.value - 2)
+            return self
+
+    observed = []
+
+    async def score(pipeline, datapoint):
+        assert not hasattr(pipeline, "prediction_")
+        return (await pipeline.safe_run(datapoint)).prediction_
+
+    async def run():
+        pipeline = Prediction()
+        scorer = (
+            AsyncScorer(score, single_score_callback=lambda *, step, **_: observed.append(step), progress_bar=False)
+            if configured
+            else score
+        )
+        async with Pool(n_jobs=1) as pool, validate(pipeline, DummyDataset(), scoring=scorer).as_generator() as stream:
+            paths = []
+            async for step in stream:
+                paths.append(step.path.levels)
+                pool.submit(step)
+            return await stream.result(), paths
+
+    result, paths = asyncio.run(run())
+    assert result["agg__score"] == [1.2]
+    assert result["single__score"] == [[2, 1, 0, 1, 2]]
+    assert sum(path[-1] == "predict" for path in paths) == 5
+    assert observed == (list(range(5)) if configured else [])
+
+
+@pytest.mark.parametrize("placement", ["auto", "inline"])
+def test_failed_task_reports_path_with_user_context(placement):
+    """Both dispatch modes attach the keyed leaf path to the original error."""
+    from tpcp.aio import Task
+    from tpcp.misc import warning_error_context
+
+    def fail():
+        with warning_error_context("roi", {"sample_start": 42}):
+            raise ValueError("unusable signal")
+
+    async def recording():
+        await Task(fail, name="detect", key=7)()
+
+    async def run():
+        async with Pool() as pool:
+            await pool.submit(Task(recording, name="recording", key=2)(), descendants=placement)
+
+    with pytest.raises(ValueError, match="unusable signal") as error:
+        asyncio.run(run())
+    notes = "\n".join(error.value.__notes__)
+    assert "(('recording', 2), ('detect', 7))" in notes
+    assert "sample_start" in notes and "42" in notes

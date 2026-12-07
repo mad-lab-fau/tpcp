@@ -170,3 +170,28 @@ def test_checkpoint_shared_waiter_cancellation(tmp_path):
             assert await second == 1
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("placement", ["auto", "inline"])
+def test_worker_warning_records_include_task_path(placement):
+    """The existing warning collector sees paths from both execution modes."""
+    import warnings
+
+    from tpcp.misc import warning_error_context
+
+    def warn():
+        warnings.warn("short signal", stacklevel=1)
+
+    async def workflow():
+        await Task(warn, name="detect", key=7)()
+
+    async def run():
+        with warning_error_context("recording", {"ordinal": 2}, record_only=True) as context:
+            async with Pool() as pool:
+                await pool.submit(Task(workflow, name="recording", key=2)(), descendants=placement)
+        return context.records
+
+    [record] = asyncio.run(run())
+    assert record.type == "warning"
+    assert "(('recording', 2), ('detect', 7))" in record.context
+    assert "ordinal=2" in record.context

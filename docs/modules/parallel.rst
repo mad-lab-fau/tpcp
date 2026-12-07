@@ -178,3 +178,10 @@ by submitting or awaiting a workflow as a checkpoint.
 ``CachedTask`` uses the ordinary joblib function cache across run IDs.
 Use ``Memory.cache`` directly for regular functions that can run in the calling
 process. See ``examples/validation/_08_shared_tasks.py`` for a runnable example.
+
+Task warnings and errors
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+Pool tasks add their keyed path and resource to the existing warning and error
+context. User contexts contribute their own fields. Descendants of a workflow
+submitted inline retain their full path inside the subprocess.

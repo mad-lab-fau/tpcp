@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Async scorers can await native async pipelines. Task paths appear in warning and error contexts.
+
 - Added task-based mapping to typed iterators under `tpcp.aio.misc`.
 
 - Async validation, optimization, and task execution are available under `tpcp.aio`.

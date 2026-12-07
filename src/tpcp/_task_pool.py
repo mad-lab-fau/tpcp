@@ -37,8 +37,19 @@ active_worker: ContextVar[Pool | _Inline | None] = ContextVar("active_worker", d
 _EMPTY_PATH = TaskPath()
 _path = ContextVar("task_path", default=_EMPTY_PATH)
 _stream: ContextVar[TaskRun | None] = ContextVar("task_stream", default=None)
-_seen: ContextVar[dict[str, object] | None] = ContextVar("checkpoint_paths", default=None)
+_seen: ContextVar[dict[str | None, object] | None] = ContextVar("checkpoint_paths", default=None)
 _ancestry: ContextVar[tuple[object, ...]] = ContextVar("task_ancestry", default=())
+
+
+def _child_path(task):
+    name = task.name or getattr(task.func, "__qualname__", type(task.func).__name__)
+    return TaskPath((*_path.get().segments, (name, task.key)))
+
+
+def _task_diagnostics(task):
+    from tpcp.misc import warning_error_context
+
+    return warning_error_context("task", {"path": _path.get().segments, "resource": task.resource})
 
 
 class Step:
@@ -207,9 +218,7 @@ class Pool(_Coordinator):
         return await self._admit(task, _stream.get(), "auto", offer=True)
 
     async def _admit(self, task, stream, descendants, *, offer):
-        name = task.name or getattr(task.func, "__qualname__", type(task.func).__name__)
-        path = TaskPath((*_path.get().segments, (name, task.key)))
-        path_token = _path.set(path)
+        path_token = _path.set(_child_path(task))
         ancestor_token = _ancestry.set((*_ancestry.get(), object()))
         registry = _seen.get()
         seen_token = _seen.set({} if registry is None else registry)
@@ -234,32 +243,33 @@ class Pool(_Coordinator):
         stream_token = _stream.set(stream)
         worker_token = active_worker.set(self)
         try:
-            self._check_active_parents()
-            if (descendants == "inline" or task.checkpoint) and isinstance(task, _LocalWorkflow):
-                raise TypeError("State-mutating workflows require coordinator execution.")
-            if task.checkpoint or task.cached:
-                if self.memory is None:
-                    raise ValueError("Persistent tasks require joblib Memory.")
-                path = _path.get().segments
-                if task.checkpoint:
-                    _register_checkpoint(path)
-                prepared = await asyncio.to_thread(
-                    self._prepare, self._resolve(task), (self.run_id, path), self._parents.get()
-                )
+            with _task_diagnostics(task):
+                self._check_active_parents()
+                if (descendants == "inline" or task.checkpoint) and isinstance(task, _LocalWorkflow):
+                    raise TypeError("State-mutating workflows require coordinator execution.")
+                if task.checkpoint or task.cached:
+                    if self.memory is None:
+                        raise ValueError("Persistent tasks require joblib Memory.")
+                    path = _path.get().segments
+                    if task.checkpoint:
+                        _register_checkpoint(path)
+                    prepared = await asyncio.to_thread(
+                        self._prepare, self._resolve(task), (self.run_id, path), self._parents.get()
+                    )
+                    if descendants == "inline" and task.kind == "workflow":
+                        prepared = replace(prepared, task=_inline_task(prepared.task))
+                    if stream is not None:
+                        # The stream owns its offers. A peer can reacquire the storage claim if it closes.
+                        return await self._execute(prepared)
+                    if task.cached:
+                        key = (prepared.task_id, tuple(p.attempt for p in prepared.parents))
+                        return await self._shared_call(key, self._execute, prepared)
+                    return await self._checkpoint_result(prepared)
                 if descendants == "inline" and task.kind == "workflow":
-                    prepared = replace(prepared, task=_inline_task(prepared.task))
-                if stream is not None:
-                    # The stream owns its offers. A peer can reacquire the storage claim if it closes.
-                    return await self._execute(prepared)
-                if task.cached:
-                    key = (prepared.task_id, tuple(p.attempt for p in prepared.parents))
-                    return await self._shared_call(key, self._execute, prepared)
-                return await self._checkpoint_result(prepared)
-            if descendants == "inline" and task.kind == "workflow":
-                task = _inline_task(task)
-            result = await task._execute()
-            self._check_active_parents()
-            return result
+                    task = _inline_task(task)
+                result = await task._execute()
+                self._check_active_parents()
+                return result
         finally:
             _stream.reset(stream_token)
             active_worker.reset(worker_token)
@@ -298,11 +308,19 @@ def _register_checkpoint(path):
 
 
 def _inline_task(task):
-    return BoundTask(_inline_root, args=(task,), resource=task.resource, metadata=task.metadata)
+    return BoundTask(_inline_root, args=(task, _path.get()), resource=task.resource, metadata=task.metadata)
 
 
 class _Inline:
     async def execute(self, task: BoundTask) -> Any:
+        token = _path.set(_child_path(task))
+        try:
+            with _task_diagnostics(task):
+                return await self._execute(task)
+        finally:
+            _path.reset(token)
+
+    async def _execute(self, task: BoundTask) -> Any:
         if task.cached or task.checkpoint:
             raise TypeError("Inline descendants cannot access coordinator persistence.")
         if task.resource == "gpu" and get_worker_context().resource != "gpu":
@@ -320,11 +338,13 @@ class _Inline:
                 _current_worker_context.reset(token)
 
 
-def _inline_root(task):
+def _inline_root(task, path):
     worker = _Inline()
     token = active_worker.set(worker)
+    path_token = _path.set(path)
     try:
         # Cached and checkpointed roots are coordinated before dispatch.
-        return asyncio.run(worker.execute(replace(task, checkpoint=False, cached=False)))
+        return asyncio.run(worker._execute(replace(task, checkpoint=False, cached=False)))
     finally:
+        _path.reset(path_token)
         active_worker.reset(token)

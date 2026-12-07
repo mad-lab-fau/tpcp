@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
 
 from tqdm.auto import tqdm
 
@@ -17,25 +18,41 @@ from tpcp.misc import warning_error_context
 from tpcp.parallel import BoundTask, Task, job_metadata
 from tpcp.validate._cross_val_helper import _normalize_splitter
 from tpcp.validate._scorer import Scorer as SyncScorer
-from tpcp.validate._scorer import _aggregate_scores, _record_score, _score_datapoint, _Scorer, _validate_scorer
+from tpcp.validate._scorer import (
+    _aggregate_scores,
+    _datapoint_scoring_context,
+    _record_score,
+    _score_datapoint,
+    _Scorer,
+    _validate_scorer,
+)
 from tpcp.validate._validate import _format_cv_results, _format_validation_results
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from sklearn.model_selection import BaseCrossValidator
 
     from tpcp import Dataset
     from tpcp.aio.optimize import BaseOptimize
     from tpcp.validate._cross_val_helper import BaseDatasetSplitter
-    from tpcp.validate._scorer import ScorerTypes
+    from tpcp.validate._scorer import Aggregator, ScorerTypes, ScoreType
 
 __all__ = ["Scorer", "cross_validate", "validate"]
+
+_Pipeline = TypeVar("_Pipeline", bound="Pipeline | AsyncPipeline")
+
+if TYPE_CHECKING:
+    from tpcp import Pipeline
+
+    _ScoreFunc = Callable[[_Pipeline, DatasetT], ScoreType | Awaitable[ScoreType]]
 
 
 def cross_validate(
     optimizable: BaseOptimize[PipelineT, DatasetT],
     dataset: DatasetT,
     *,
-    scoring: ScorerTypes[PipelineT, DatasetT] | Scorer[PipelineT, DatasetT],
+    scoring: ScorerTypes[PipelineT, DatasetT] | Scorer[PipelineT, DatasetT] | _ScoreFunc[PipelineT, DatasetT],
     cv: BaseDatasetSplitter | int | BaseCrossValidator | list | None = None,
     optimize_params: dict[str, Any] | None = None,
     return_train_score: bool = False,
@@ -70,7 +87,7 @@ async def _cross_validate_async(
     optimizable: BaseOptimize[PipelineT, DatasetT],
     dataset: DatasetT,
     *,
-    scoring: ScorerTypes[PipelineT, DatasetT] | Scorer[PipelineT, DatasetT],
+    scoring: ScorerTypes[PipelineT, DatasetT] | Scorer[PipelineT, DatasetT] | _ScoreFunc[PipelineT, DatasetT],
     cv: BaseDatasetSplitter | int | BaseCrossValidator | list | None = None,
     optimize_params: dict[str, Any] | None = None,
     return_train_score: bool = False,
@@ -79,7 +96,11 @@ async def _cross_validate_async(
     resource: Literal["cpu", "gpu"] = "cpu",
 ):
     """Clone each optimizer, await its action and score the pipeline it returns."""
-    scorer = _serial_scorer(optimizable.pipeline, scoring)
+    if _is_async_scoring(scoring):
+        scorer = scoring if isinstance(scoring, Scorer) else Scorer(cast("_ScoreFunc", scoring))
+        scorer = scorer.clone().set_params(progress_bar=False)
+    else:
+        scorer = _serial_scorer(optimizable.pipeline, scoring)
     splits = list(_normalize_splitter(cv).split(cast("Dataset", dataset)))
 
     results = await _gather_with_progress(
@@ -128,12 +149,16 @@ async def _evaluate_fold(
                 job_metadata(stage=f"{prefix}_score"),
                 warning_error_context(f"{prefix}_score", {"data_labels": subset.group_labels}),
             ):
-                scores = cast(
-                    "dict[str, Any]",
-                    await Task(_score, resource=resource)(
-                        optimizer.optimized_pipeline_, cast("Dataset", subset), scorer, None
-                    ),
-                )
+                if isinstance(scorer, Scorer):
+                    agg, single = await scorer(optimizer.optimized_pipeline_, subset, resource=resource)
+                    scores = {"scores": agg, "single__scores": single}
+                else:
+                    scores = cast(
+                        "dict[str, Any]",
+                        await Task(_score, resource=resource)(
+                            optimizer.optimized_pipeline_, cast("Dataset", subset), scorer, None
+                        ),
+                    )
             result[f"{prefix}__scores"] = scores["scores"]
             result[f"{prefix}__single__scores"] = scores["single__scores"]
         result["debug__score_time"] = time.perf_counter() - score_start
@@ -144,21 +169,55 @@ async def _evaluate_fold(
         return result
 
 
-class Scorer(_Scorer[PipelineT, DatasetT]):
-    """Score independent pipeline clones, then process results in dataset order."""
+class Scorer(_Scorer[Any, DatasetT], Generic[_Pipeline, DatasetT]):
+    """Score pipeline clones and aggregate results in dataset order.
 
-    def __call__(self, pipeline: PipelineT, dataset: DatasetT, *, resource="cpu") -> BoundTask:
+    Async score functions run on the coordinator and can await pipeline actions.
+    Synchronous score functions on synchronous pipelines run in the worker pool.
+    """
+
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            score_func: _ScoreFunc[_Pipeline, DatasetT],
+            *,
+            final_aggregator: Callable[..., Any] | None = None,
+            default_aggregator: Aggregator = ...,
+            single_score_callback: Callable[..., None] | None = None,
+            n_jobs: int | None = None,
+            verbose: int = 0,
+            pre_dispatch: str | int = "2*n_jobs",
+            progress_bar: bool = True,
+        ) -> None: ...
+
+    def __call__(self, pipeline: _Pipeline, dataset: DatasetT, *, resource="cpu") -> BoundTask:
         """Bind per-datapoint scoring and ordered aggregation."""
         return _LocalWorkflow(_score_dataset)(self, pipeline, dataset, resource)
 
 
+def _is_async_scoring(scoring):
+    func = scoring.score_func if isinstance(scoring, _Scorer) else scoring
+    return inspect.iscoroutinefunction(func) or (callable(func) and inspect.iscoroutinefunction(func.__call__))
+
+
+async def _score_datapoint_async(score_func, pipeline, index, datapoint):
+    with _datapoint_scoring_context(index, datapoint):
+        return index, await score_func(pipeline.clone(), datapoint)
+
+
 async def _score_dataset(scorer, pipeline, dataset, resource):
-    _require_sync_pipeline(pipeline)
+    is_async = _is_async_scoring(scorer)
+    if not is_async:
+        _require_sync_pipeline(pipeline)
+    score_datapoint = _score_datapoint_async if is_async else _score_datapoint
     scores = []
     with tqdm(total=len(dataset), desc="Datapoints", disable=not scorer.progress_bar) as bar:
 
         async def score(index, datapoint):
-            result = await Task(_score_datapoint, resource=resource)(scorer.score_func, pipeline, index, datapoint)
+            result = await Task(score_datapoint, name="score", key=index, resource=resource)(
+                scorer.score_func, pipeline, index, datapoint
+            )
             bar.update()
             return result
 
@@ -184,12 +243,15 @@ def _require_sync_pipeline(pipeline):
 
     if isinstance(pipeline, (AsyncPipeline, BaseOptimize)):
         raise TypeError(
-            "This operation requires a synchronous pipeline. Compose native async pipeline actions directly."
+            "This operation requires a synchronous pipeline. "
+            "Use an async score function with aio.validate for native async pipelines."
         )
 
 
 def _serial_scorer(pipeline, scoring):
     _require_sync_pipeline(pipeline)
+    if _is_async_scoring(scoring):
+        raise TypeError("This operation requires a synchronous score function.")
     if type(scoring) is Scorer:
         scoring = SyncScorer(**scoring.get_params(deep=False))
     elif isinstance(scoring, Scorer):
@@ -198,25 +260,26 @@ def _serial_scorer(pipeline, scoring):
 
 
 def validate(
-    pipeline: PipelineT,
+    pipeline: _Pipeline,
     dataset: DatasetT,
     *,
-    scoring: ScorerTypes[PipelineT, DatasetT] | Scorer[PipelineT, DatasetT],
+    scoring: ScorerTypes[PipelineT, DatasetT] | Scorer[_Pipeline, DatasetT] | _ScoreFunc[_Pipeline, DatasetT],
     progress_bar: bool | None = None,
     resource: Literal["cpu", "gpu"] = "cpu",
 ) -> BoundTask:
-    """Evaluate a synchronous pipeline and return the regular validation result fields."""
+    """Evaluate a pipeline and return the regular validation result fields."""
     return _LocalWorkflow(_validate)(pipeline, dataset, scoring, resource, progress_bar)
 
 
 async def _validate(pipeline, dataset, scoring, resource, progress_bar):
-    _require_sync_pipeline(pipeline)
+    if not _is_async_scoring(scoring):
+        _require_sync_pipeline(pipeline)
     if progress_bar is not None:
         if isinstance(scoring, _Scorer):
             raise ValueError("Set progress_bar on the supplied Scorer.")
         scoring = Scorer(scoring, progress_bar=progress_bar)
     start = time.perf_counter()
-    if isinstance(scoring, SyncScorer) and type(scoring) is not SyncScorer:
+    if isinstance(scoring, SyncScorer) and type(scoring) is not SyncScorer and not _is_async_scoring(scoring):
         result = await Task(_score, resource=resource)(
             pipeline.clone(), dataset, scoring.clone().set_params(n_jobs=1), None, return_times=True
         )
