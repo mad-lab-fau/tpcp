@@ -414,13 +414,11 @@ __all__ = [
     "BoundTask",
     "CachedTask",
     "ClaimLostError",
-    "Decision",
     "InMemoryTaskStorage",
     "Job",
     "JobEvent",
     "Parallel",
     "Pool",
-    "PreparedTask",
     "SQLiteTaskStorage",
     "Task",
     "TaskConfig",
@@ -428,7 +426,6 @@ __all__ = [
     "TaskRecord",
     "TaskStorage",
     "TaskTransaction",
-    "Worker",
     "WorkerContext",
     "delayed",
     "execution_context",
@@ -467,4 +464,4 @@ from tpcp._task_storage import (  # noqa: E402
     TaskStorage,
     TaskTransaction,
 )
-from tpcp._task_worker import ClaimLostError, Decision, PreparedTask, Worker  # noqa: E402
+from tpcp._task_worker import ClaimLostError  # noqa: E402

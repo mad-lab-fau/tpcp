@@ -33,7 +33,7 @@ class CallArtifacts:
             self.call_id = (self.function.func_id, self.function._get_args_id(*args, **task.kwargs))
         else:  # joblib 1.3
             self.call_id = self.function._get_output_identifiers(*args, **task.kwargs)
-        identity = ("cached",) if task.cached else ("scope", scope)
+        identity = ("cached",)
         self.task_id = json.dumps([os.path.realpath(self.backend.location), identity, self.call_id])
         self.args = task.args
         self.kwargs = task.kwargs
@@ -41,7 +41,7 @@ class CallArtifacts:
     def reference(self, attempt):
         if self.cached:
             return json.dumps(self.call_id)
-        directory = "__tpcp_checkpoints_v2__" if self.checkpoint else "__tpcp_tasks__"
+        directory = "__tpcp_checkpoints_v2__"
         return json.dumps([directory, joblib_hash(self.task_id), attempt])
 
     def available(self, reference):

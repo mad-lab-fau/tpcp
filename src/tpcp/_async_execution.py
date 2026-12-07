@@ -91,11 +91,11 @@ class BoundTask(Job[_Result_co]):
         return TaskRun(self, flat)
 
     def __await__(self) -> Generator[Any, None, _Result_co]:
-        from tpcp._task_worker import active_worker
+        from tpcp._task_pool import active_worker
 
         worker = active_worker.get()
         if (self.cached or self.checkpoint) and worker is None:
-            raise RuntimeError("CachedTask or checkpoint requires an active Worker or Pool.")
+            raise RuntimeError("CachedTask or checkpoint requires an active Pool.")
         return (worker.execute(self) if worker else self._execute()).__await__()
 
     async def _execute(self) -> _Result_co:
@@ -412,7 +412,6 @@ class _AsyncExecution:
             **executor_kwargs,
         )
         # Coordinated participants sharing this pool share its admission budget.
-        self.scope_slots = _SharedSlots(n_jobs)
         self.claim_slots = _SharedSlots(n_jobs, n_gpu_jobs)
         self._slots = asyncio.Semaphore(n_jobs)
         self._gpu_slots = asyncio.Semaphore(n_gpu_jobs)
@@ -723,7 +722,6 @@ async def _execution_context(*, n_jobs, n_gpu_jobs, coordinated, gpu_ids=None, o
             if active is not None:
                 execution._job_ids = active._job_ids
                 execution._batch_ids = active._batch_ids
-                execution.scope_slots = active.scope_slots
                 execution.claim_slots = active.claim_slots
                 execution._gpu_ids = active._gpu_ids
             _active_executions[loop] = execution
@@ -750,8 +748,7 @@ async def _execution_context(*, n_jobs, n_gpu_jobs, coordinated, gpu_ids=None, o
 
 async def _run_local_call(func, /, *args, **kwargs):
     """Admit a live, non-replayable CPU operation and wait for it before releasing capacity."""
-    from tpcp._task_pool import _Inline
-    from tpcp._task_worker import active_worker
+    from tpcp._task_pool import _Inline, active_worker
 
     worker = active_worker.get()
     if isinstance(worker, _Inline):

@@ -1,4 +1,4 @@
-"""Coordination through public Worker and joblib interfaces."""
+"""Coordination through public Pool and joblib interfaces."""
 
 import asyncio
 import uuid
@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from joblib import Memory
 
-from tpcp.parallel import CachedTask, InMemoryTaskStorage, Pool, Task, Worker
+from tpcp.parallel import CachedTask, InMemoryTaskStorage, Pool, Task
 
 
 def sample(*, resource):
@@ -26,7 +26,8 @@ def test_scoped_and_cached_calls(tmp_path):
             assert a != b
             assert a[0] == b[0] == "argument"
             shared = await CachedTask(sample)(resource="argument")
-            assert shared == memory.cache(sample)(resource="argument")
+            cached: Any = memory.cache(sample)
+            assert shared == cached(resource="argument")
 
     asyncio.run(scenario())
 
@@ -38,57 +39,14 @@ def test_cached_artifact_removal_and_existing_joblib_hit(tmp_path):
     original = cached(resource="gpu")
 
     async def scenario():
-        async with Worker(memory) as worker:
+        async with Pool(memory) as pool:
             task = CachedTask(sample)(resource="gpu")
             assert await task == original
-            prepared = worker.prepare(task)
             cached.clear(warn=False)
-            assert await worker.execute(task) != original
-            assert await worker.result(worker.acquire(prepared)) == cached(resource="gpu")
+            assert await pool.submit(task) != original
+            assert await task == cached(resource="gpu")
 
     asyncio.run(scenario())
-
-
-def test_scope_takeover_fences_child_and_reuses_completed_results(tmp_path):
-    """Reject writes from both an expired scope and its child claim."""
-    import pytest
-
-    from tpcp.parallel import ClaimLostError
-
-    async def scenario():
-        store = InMemoryTaskStorage()
-        memory = Memory(tmp_path, verbose=0)
-        # Blocking the owner loop models a stalled coordinator that cannot heartbeat.
-        async with (
-            Worker(memory, store, n_jobs=2, lease_seconds=0.3) as first,
-            Worker(memory, store, n_jobs=2) as second,
-            first.subtask("fold", key=1) as old,
-        ):
-            completed = Task(sample)(resource="done")
-            value = await first.execute(completed)
-            pending = first.acquire(first.prepare(Task(sample)(resource="next")))
-            import time
-
-            time.sleep(0.35)
-            async with second.subtask("fold", key=1) as new:
-                assert new.acquired
-                assert await second.execute(completed) == value
-                with pytest.raises(ClaimLostError):
-                    await first.run(pending)
-                await new.complete(value)
-            from tpcp.aio import Algorithm
-
-            async def local_action():
-                pytest.fail("A stale owner executed a caller-owned action")
-
-            with pytest.raises(ClaimLostError):
-                await first.execute(Algorithm().action(local_action))
-            with pytest.raises(ClaimLostError):
-                await old.complete("stale")
-            raise ClaimLostError("leave expired owner")
-
-    with pytest.raises(ClaimLostError, match="leave expired owner"):
-        asyncio.run(scenario())
 
 
 def test_sqlite_processes_share_result_and_resume(tmp_path):
@@ -174,7 +132,9 @@ def test_remote_wait_leaves_capacity_and_cancelled_caller_keeps_shared_work(tmp_
             waiter.cancel()
             await asyncio.gather(waiter, return_exceptions=True)
             try:
-                assert (await asyncio.wait_for(second.execute(Task(sample)(resource="free")), 5))[0] == "free"
+                assert (await asyncio.wait_for(second.submit(Task(sample)(resource="free").as_checkpoint()), 5))[
+                    0
+                ] == "free"
             finally:
                 (tmp_path / "release").touch()
             assert await peer == "done"
@@ -199,12 +159,12 @@ def test_joblib_code_invalidation(tmp_path):
 
     async def scenario():
         memory = Memory(tmp_path / "cache", verbose=0)
-        async with Pool(memory) as worker:
-            assert await worker.submit(CachedTask(implementation(1))(2)) == 3
+        async with Pool(memory) as pool:
+            assert await pool.submit(CachedTask(implementation(1))(2)) == 3
             updated = implementation(10)
-            assert await worker.submit(CachedTask(updated)(2)) == 12
+            assert await pool.submit(CachedTask(updated)(2)) == 12
             assert memory.cache(updated)(2) == 12
-            assert await worker.submit(CachedTask(updated)(3)) == 13
+            assert await pool.submit(CachedTask(updated)(3)) == 13
 
     asyncio.run(scenario())
 
@@ -218,9 +178,9 @@ def test_thread_participants_share_in_memory_claims(tmp_path):
     storage = InMemoryTaskStorage()
 
     async def participant():
-        async with Worker(Memory(tmp_path), storage):
+        async with Pool(Memory(tmp_path), storage):
             await asyncio.to_thread(barrier.wait, 5)
-            return await Task(sample)(resource="cpu")
+            return await Task(sample)(resource="cpu").as_checkpoint()
 
     with ThreadPoolExecutor(2) as executor:
         results = list(executor.map(lambda _: asyncio.run(participant()), range(2)))
@@ -232,7 +192,7 @@ if TYPE_CHECKING:
 
     from tpcp.parallel import BoundTask
 
-    async def _check_types(worker: Worker):
+    async def _check_types():
         def score(value: int, *, resource: str) -> float:
             return float(value) if resource else 0.0
 
@@ -243,10 +203,10 @@ if TYPE_CHECKING:
         assert_type(leaf, BoundTask[float])
         assert_type(await Task(fold)(1), str)
         assert_type(await CachedTask(score)(1, resource="local"), float)
-        assert_type(await worker.run(worker.acquire(worker.prepare(leaf))), float)
+        assert_type(await leaf, float)
 
 
-def test_cached_call_requires_worker():
+def test_cached_call_requires_pool():
     """Do not silently bypass shared cache semantics."""
     import pytest
 
@@ -254,7 +214,7 @@ def test_cached_call_requires_worker():
 
     async def scenario():
         async with execution_context():
-            with pytest.raises(RuntimeError, match="active Worker"):
+            with pytest.raises(RuntimeError, match="active Pool"):
                 await CachedTask(sample)(resource="cpu")
 
     asyncio.run(scenario())
@@ -265,26 +225,6 @@ def test_prototype_task_class_and_positional_binding():
     effect: Task[str] = Task(str, (1,))
     assert isinstance(effect, Task)
     assert isinstance(Task(sample)(resource="cpu"), Task)
-
-
-async def nested_sample():
-    """Compose an ordinary leaf on the active coordinator."""
-    return await Task(sample)(resource="nested")
-
-
-def test_prepared_workflow_runs_children_in_captured_scope(tmp_path):
-    """Preparing a workflow fixes its scope even if run much later."""
-
-    async def scenario():
-        async with Worker(Memory(tmp_path)) as worker:
-            with worker.scope("A"), worker.scope("fold"):
-                expected = await Task(sample)(resource="nested")
-                prepared = worker.prepare(Task(nested_sample)())
-            with worker.scope("B"):
-                assert await worker.run(worker.acquire(prepared)) == expected
-                assert await Task(sample)(resource="nested") != expected
-
-    asyncio.run(scenario())
 
 
 def test_staging_large_result_leaves_coordinator_and_storage_available(tmp_path):
@@ -301,18 +241,20 @@ def test_staging_large_result_leaves_coordinator_and_storage_available(tmp_path)
             return int, (42,)
 
     async def scenario():
-        async with Worker(Memory(tmp_path)) as worker:
-            async with worker.subtask("fold", key=1) as fold:
-                pending = asyncio.create_task(fold.complete(SlowResult()))
-                try:
-                    assert await asyncio.to_thread(writing.wait, 5)
-                    assert worker.acquire(worker.prepare(Task(sample)(resource="independent"))).acquired
-                finally:
-                    release.set()
-                await pending
-            async with worker.subtask("fold", key=1) as replay:
-                assert not replay.acquired
-                assert await replay.result() == 42
+        async with Pool(Memory(tmp_path)) as pool:
+
+            async def slow():
+                return SlowResult()
+
+            task = Task(slow)().as_checkpoint()
+            pending = pool.submit(task)
+            try:
+                assert await asyncio.to_thread(writing.wait, 5)
+                await Task(sample)(resource="independent").as_checkpoint()
+            finally:
+                release.set()
+            await pending
+            assert await task == 42
 
     asyncio.run(scenario())
 
@@ -332,7 +274,7 @@ def test_public_dispatch_coordinates_context_calls(tmp_path):
         async with execution_context() as adapter:
             cached = CachedTask(sample)(resource="cpu")
             for submit in (adapter.run, run_in_worker):
-                with pytest.raises(RuntimeError, match="active Worker"):
+                with pytest.raises(RuntimeError, match="active Pool"):
                     await submit(cached)
             async with Pool(Memory(tmp_path)):
                 call = Task(context_sample, ("arg",), pass_context=True).as_checkpoint()
@@ -343,50 +285,19 @@ def test_public_dispatch_coordinates_context_calls(tmp_path):
     asyncio.run(scenario())
 
 
-def test_corrupt_artifact_recovery(tmp_path):
-    """Recompute damaged ordinary and persistent entries once."""
-    import json
-    from pathlib import Path
+@pytest.mark.parametrize("cached", [False, True])
+def test_corrupt_artifact_recovery(tmp_path, cached):
+    """Recompute damaged checkpoint and joblib cache entries once."""
 
     async def scenario():
-        async with Worker(Memory(tmp_path)) as worker:
-            for task in (Task(sample)(resource="cpu"), CachedTask(sample)(resource="cpu")):
-                old = await task
-                decision = worker.acquire(worker.prepare(task))
-                assert decision.record.artifact is not None
-                path = Path(decision.prepared.artifacts.backend.location).joinpath(
-                    *json.loads(decision.record.artifact)
-                )
-                (path / "output.pkl").write_bytes(b"damaged")
-                new = await task
-                assert new != old
-                assert await task == new
-
-    asyncio.run(scenario())
-
-
-def test_subtask_capacity_shared_across_workers(tmp_path):
-    """Top-level scopes share a slot while the admitted scope can still run leaves."""
-
-    async def scenario():
-        memory = Memory(tmp_path)
-        started = asyncio.Event()
-        entered = asyncio.Event()
-        async with Worker(memory) as first, Worker(memory) as second:
-
-            async def contender():
-                started.set()
-                async with second.subtask("fold", key=2) as sub:
-                    entered.set()
-                    await sub.complete(2)
-
-            async with first.subtask("fold", key=1) as sub:
-                pending = asyncio.create_task(contender())
-                await started.wait()
-                value = await first.execute(Task(sample)(resource="cpu"))
-                assert not entered.is_set()
-                await sub.complete(value)
-            await asyncio.wait_for(pending, 5)
+        async with Pool(Memory(tmp_path)):
+            task = CachedTask(sample)(resource="cpu") if cached else Task(sample)(resource="cpu").as_checkpoint()
+            old = await task
+            [output] = tmp_path.rglob("output.pkl")
+            output.write_bytes(b"damaged")
+            new = await task
+            assert new != old
+            assert await task == new
 
     asyncio.run(scenario())
 
@@ -422,8 +333,8 @@ def test_replacement_during_failed_load_is_preserved(tmp_path, monkeypatch):
     asyncio.run(scenario())
 
 
-def test_worker_loop_binding_and_owner_identity(tmp_path):
-    """Deferred arguments run on the loop and an ordinary owner keeps its value."""
+def test_pool_loop_binding_and_owner_identity(tmp_path):
+    """Deferred arguments run on the loop and a checkpoint owner keeps its value."""
 
     async def scenario():
         value = []
@@ -443,30 +354,33 @@ def test_worker_loop_binding_and_owner_identity(tmp_path):
         kwargs["argument"] = 2
         metadata["fold"] = 1
         assert task.metadata == metadata
-        async with Worker(Memory(tmp_path, mmap_mode="r")):
-            assert await task is value
-            assert await task is not value
+        async with Pool(Memory(tmp_path, mmap_mode="r")):
+            assert await task.as_checkpoint() is value
+            assert await task.as_checkpoint() is not value
 
     asyncio.run(scenario())
 
 
-def test_explicit_run_cancellation_releases_lease(tmp_path):
-    """A timed-out owner immediately yields its claim."""
+def test_checkpoint_cancellation_releases_lease(tmp_path):
+    """A cancelled owner immediately yields its claim."""
 
     async def scenario():
+        started = asyncio.Event()
         release = asyncio.Event()
 
         async def blocked():
+            started.set()
             await release.wait()
 
-        async with Worker(Memory(tmp_path)) as worker:
-            prepared = worker.prepare(Task(blocked)())
-            try:
-                with pytest.raises(TimeoutError):
-                    await asyncio.wait_for(worker.run(worker.acquire(prepared)), 0.05)
-                assert worker.acquire(prepared).acquired
-            finally:
-                release.set()
+        async with Pool(Memory(tmp_path)) as pool:
+            task = Task(blocked)().as_checkpoint()
+            handle = pool.submit(task)
+            await asyncio.wait_for(started.wait(), 5)
+            handle.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await handle
+            release.set()
+            await asyncio.wait_for(pool.submit(task), 5)
 
     asyncio.run(scenario())
 
@@ -499,20 +413,23 @@ def test_cancelled_staging_cannot_publish(tmp_path, monkeypatch):
     monkeypatch.setattr(CallArtifacts, "stage", stage)
 
     async def scenario():
-        async with Worker(Memory(tmp_path)) as worker:
-            async with worker.subtask("fold", key=1) as sub:
-                pending = asyncio.create_task(sub.complete(SlowResult()))
-                try:
-                    assert await asyncio.to_thread(entered.wait, 5)
-                    pending.cancel()
-                    with pytest.raises(asyncio.CancelledError):
-                        await pending
-                finally:
-                    release.set()
-                assert await asyncio.to_thread(discarded.wait, 5)
-                await sub.complete(42)
-            async with worker.subtask("fold", key=1) as peer:
-                assert await peer.result() == 42
+        async with Pool(Memory(tmp_path)) as pool:
+
+            async def result():
+                return 42 if entered.is_set() else SlowResult()
+
+            task = Task(result)().as_checkpoint()
+            pending = pool.submit(task)
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+                pending.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await pending
+                assert await task == 42
+            finally:
+                release.set()
+            assert await asyncio.to_thread(discarded.wait, 5)
+            assert await task == 42
 
     asyncio.run(scenario())
 
@@ -527,16 +444,16 @@ def test_plain_memory_repairs_recorded_damage(tmp_path):
     memory = Memory(tmp_path)
 
     async def scenario():
-        async with Worker(memory) as worker:
+        async with Pool(memory) as pool:
             task = CachedTask(sample)(resource="cpu")
             old = await task
-            prepared = worker.prepare(task)
-            decision = worker.acquire(prepared)
+            prepared = pool._prepare(task, (), ())
+            decision = pool._acquire(prepared)
             assert decision.record.artifact is not None
             output = Path(prepared.artifacts.backend.location, *json.loads(decision.record.artifact), "output.pkl")
             output.write_bytes(b"broken")
             with pytest.raises(ClaimLostError):
-                await worker.result(decision)
+                await pool._result(decision)
             output.unlink()
             cached: Any = memory.cache(sample)
             repaired = cached(resource="cpu")
@@ -564,16 +481,27 @@ def test_stalled_coordinator_releases_expired_capacity(tmp_path, scope):
             assert resume.wait(10)
 
     async def participant(owner):
-        async with Worker(Memory(tmp_path), storage, n_gpu_jobs=1, lease_seconds=0.25, on_job_event=on_event) as worker:
+        async with Pool(Memory(tmp_path), storage, n_gpu_jobs=1, lease_seconds=0.25, on_job_event=on_event):
             if scope:
-                async with worker.subtask("fold", key=1) as sub:
-                    assert sub.acquired
+
+                async def fold():
+                    child = Task(sample)(resource="done").as_checkpoint()
+                    value = await child
                     if owner:
                         stalled.set()
                         assert resume.wait(10)
-                    await sub.complete(42)
-            else:
-                await Task(sample, resource="gpu")(resource="gpu")
+                        from tpcp.aio import Algorithm
+
+                        async def stale_action():
+                            pytest.fail("Expired checkpoint ran a caller-owned action")
+
+                        with pytest.raises(ClaimLostError):
+                            await Algorithm().action(stale_action)
+                        await Task(sample)(resource="stale")
+                    return value
+
+                return await Task(fold)().as_checkpoint()
+            return await Task(sample, resource="gpu")(resource="gpu").as_checkpoint()
 
     with ThreadPoolExecutor(1, thread_name_prefix="owner") as executor:
         pending = executor.submit(asyncio.run, participant(True))
@@ -589,8 +517,11 @@ def test_stalled_coordinator_releases_expired_capacity(tmp_path, scope):
             resume.set()
         with pytest.raises(ClaimLostError):
             pending.result()
-    if not scope:
-        completed = [event for event in events if event.status == "completed"]
+    completed = [event for event in events if event.status == "completed"]
+    if scope:
+        # The peer replays the child and the stale owner cannot dispatch another.
+        assert len(completed) == 1
+    else:
         assert len({event.job_id for event in completed}) == 2
         assert len({event.worker.batch_id for event in completed}) == 2
 
@@ -614,7 +545,7 @@ def test_publication_uses_coordinator_storage_thread(tmp_path):
 
 
 def test_legacy_context_checks_existing_loop_adapter(tmp_path):
-    """An existing Worker adapter cannot bypass single-loop context ownership."""
+    """An existing Pool adapter cannot bypass single-loop context ownership."""
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
@@ -623,7 +554,7 @@ def test_legacy_context_checks_existing_loop_adapter(tmp_path):
     ready, try_context, checked = Event(), Event(), Event()
 
     async def other_loop():
-        async with Worker(Memory(tmp_path)):
+        async with Pool(Memory(tmp_path)):
             ready.set()
             assert await asyncio.to_thread(try_context.wait, 5)
             with pytest.raises(RuntimeError, match="same event loop"):
@@ -632,7 +563,7 @@ def test_legacy_context_checks_existing_loop_adapter(tmp_path):
             checked.set()
 
     async def scenario():
-        async with Worker(Memory(tmp_path)):
+        async with Pool(Memory(tmp_path)):
             with ThreadPoolExecutor(1) as executor:
                 peer = executor.submit(asyncio.run, other_loop())
                 try:

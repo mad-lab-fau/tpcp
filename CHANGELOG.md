@@ -6,6 +6,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Changed
+
+- The experimental `Worker` and manual subtask API have been removed. Submit bound tasks with
+  `Pool.submit(task)` and use `task.as_checkpoint()` to persist a workflow result.
+
 ### Added
 
 - Async validation, optimization, and task execution are available under `tpcp.aio`.

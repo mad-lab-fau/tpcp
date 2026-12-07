@@ -669,7 +669,7 @@ def test_async_study_runs_each_time(custom, tmp_path):
 
     from joblib import Memory
 
-    from tpcp.aio import Worker
+    from tpcp.aio import Pool
     from tpcp.aio.optimize.optuna import CustomOptunaOptimize as AsyncCustom
     from tpcp.aio.optimize.optuna import OptunaSearch as AsyncSearch
 
@@ -705,10 +705,10 @@ def test_async_study_runs_each_time(custom, tmp_path):
     assert not visits
 
     async def run():
-        async with Worker(Memory(tmp_path), n_jobs=1) as worker:
-            with pytest.raises(TypeError, match=r"Worker\.execute"):
-                worker.prepare(task)
-            assert await worker.execute(task) is optimizer
+        async with Pool(Memory(tmp_path), n_jobs=1) as pool:
+            with pytest.raises(TypeError, match="cannot be checkpointed"):
+                await pool.submit(task.as_checkpoint())
+            assert await pool.submit(task) is optimizer
             assert await task is optimizer
 
     asyncio.run(run())
@@ -777,7 +777,7 @@ def test_concurrent_studies_refit_their_own_data(tmp_path):
     from joblib import Memory
 
     from tpcp.aio.optimize.optuna import CustomOptunaOptimize as AsyncCustom
-    from tpcp.parallel import Worker
+    from tpcp.parallel import Pool
 
     start = threading.Barrier(2)
     overlap = threading.Barrier(2)
@@ -799,7 +799,7 @@ def test_concurrent_studies_refit_their_own_data(tmp_path):
     optimizer = Optimizer(DummyPipeline(), lambda _: {}, n_trials=1)
 
     async def run(i):
-        async with Worker(Memory(tmp_path), n_jobs=2):
+        async with Pool(Memory(tmp_path), n_jobs=2):
             start.wait(timeout=5)
             await optimizer.optimize(DummyDataset()[i])
 

@@ -6,35 +6,31 @@ import asyncio
 import json
 import time
 import uuid
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Generic, TypeVar, cast
 
-from joblib import Memory
-from joblib import hash as joblib_hash
-
-from tpcp._async_execution import BoundTask, _execution_context, _LocalWorkflow
+from tpcp._async_execution import BoundTask, _execution_context
 from tpcp._task_artifacts import CallArtifacts
 from tpcp._task_storage import InMemoryTaskStorage, TaskRecord, TaskStorage
 
 if TYPE_CHECKING:
-    from tpcp._task_pool import _Inline
+    from joblib import Memory
+
 
 T = TypeVar("T")
-active_worker: ContextVar[_Coordinator | _Inline | None] = ContextVar("active_worker", default=None)
 
 
 class ClaimLostError(RuntimeError):
-    """The participant must reacquire this task or its enclosing subtask."""
+    """The participant must reacquire this task or its enclosing checkpoint."""
 
 
 @dataclass(frozen=True)
-class PreparedTask(Generic[T]):
+class _PreparedTask(Generic[T]):
     task: BoundTask[T]
     artifacts: CallArtifacts
     parents: tuple[TaskRecord, ...]
-    scope: tuple
 
     @property
     def task_id(self):
@@ -42,14 +38,10 @@ class PreparedTask(Generic[T]):
 
 
 @dataclass(frozen=True)
-class Decision(Generic[T]):
-    prepared: PreparedTask[T]
+class _Decision(Generic[T]):
+    prepared: _PreparedTask[T]
     record: TaskRecord
     acquired: bool
-
-
-def _scope_value():
-    """Identity for a manually completed scope."""
 
 
 class _Coordinator:
@@ -66,21 +58,18 @@ class _Coordinator:
         **pool_options,
     ):
         if (memory is not None and memory.store_backend is None) or lease_seconds <= 0:
-            raise ValueError("Worker requires filesystem Memory and a positive lease_seconds.")
+            raise ValueError("Pool requires filesystem Memory and a positive lease_seconds.")
         self.memory = memory
         self.storage = InMemoryTaskStorage() if storage is None else storage
         self.lease_seconds = lease_seconds
         self._pool = _execution_context(coordinated=True, n_jobs=n_jobs, n_gpu_jobs=n_gpu_jobs, **pool_options)
         self._gpu_count = n_gpu_jobs
-        self._scope: ContextVar[tuple] = ContextVar("worker_scope", default=())
         self._parents: ContextVar[tuple[TaskRecord, ...]] = ContextVar("worker_parents", default=())
         self._pending = {}
 
     async def __aenter__(self):
         execution = await self._pool.__aenter__()
-        self._scope_slots = execution.scope_slots
         self._slots = execution.claim_slots
-        self._token = active_worker.set(self)
         return self
 
     async def __aexit__(self, *exc):
@@ -96,7 +85,6 @@ class _Coordinator:
             if cancellation is not None:
                 raise cancellation
         finally:
-            active_worker.reset(self._token)
             await self._pool.__aexit__(*exc)
 
     @staticmethod
@@ -105,11 +93,10 @@ class _Coordinator:
         return replace(task, args=args, kwargs=task.kwargs.copy())
 
     def _prepare(self, task, scope, parents):
-        return PreparedTask(
+        return _PreparedTask(
             task,
             CallArtifacts(self.memory, task, scope),
             parents,
-            scope,
         )
 
     @staticmethod
@@ -135,17 +122,17 @@ class _Coordinator:
         for parent in prepared.parents:
             self._check(records, parent)
 
-    def acquire(self, prepared: PreparedTask[T]) -> Decision[T]:
+    def _acquire(self, prepared: _PreparedTask[T]) -> _Decision[T]:
         """Claim available work or return the existing attempt."""
-        return cast("Decision[T]", self._decide(prepared, claim=True))
+        return cast("_Decision[T]", self._decide(prepared, claim=True))
 
-    def _decide(self, prepared: PreparedTask[T], *, claim: bool) -> Decision[T] | None:
+    def _decide(self, prepared: _PreparedTask[T], *, claim: bool) -> _Decision[T] | None:
         with self.storage.transaction() as records:
             self._check_parents(records, prepared)
             now = time.time()
             previous = records.get(prepared.task_id)
             if previous and previous.status == "running" and previous.expires > now:
-                return Decision(prepared, previous, False)
+                return _Decision(prepared, previous, False)
             attempt = uuid.uuid4().hex
             artifact = prepared.artifacts.reference(attempt) if prepared.task.cached else None
             if previous and previous.status == "completed":
@@ -160,7 +147,7 @@ class _Coordinator:
                 if not previous or previous.status != "completed":
                     previous = TaskRecord(prepared.task_id, "completed", attempt, now, now, now, artifact)
                     records.put(previous)
-                return Decision(prepared, previous, False)
+                return _Decision(prepared, previous, False)
             if not claim:
                 return None
             record = TaskRecord(
@@ -174,7 +161,7 @@ class _Coordinator:
                 damaged,
             )
             records.put(record)
-            return Decision(prepared, record, True)
+            return _Decision(prepared, record, True)
 
     def _update(self, decision, status, stage=None, renew=None):
         with self.storage.transaction() as records:
@@ -237,28 +224,19 @@ class _Coordinator:
             beat.cancel()
             await asyncio.gather(beat, return_exceptions=True)
 
-    async def run(self, claim: Decision[T]) -> T:
-        if not claim.acquired:
-            raise ValueError("run requires an acquired claim")
-        return await self._shared_call(("claim", claim.record.attempt), self._run, claim, shield=False)
-
     async def _run(self, claim, renew=None):
         async with self._maintain(claim, renew):
-            worker_token = active_worker.set(self)
-            scope_token = self._scope.set(claim.prepared.scope)
             parent_token = self._parents.set((*claim.prepared.parents, claim.record))
             try:
                 value = await claim.prepared.task._execute()
             finally:
                 self._parents.reset(parent_token)
-                self._scope.reset(scope_token)
-                active_worker.reset(worker_token)
             await self._publish(claim, value)
             if claim.prepared.task.cached and self.memory is not None and self.memory.mmap_mode:
-                return await self.result(claim)
+                return await self._result(claim)
             return value
 
-    async def result(self, decision: Decision[T]) -> T:
+    async def _result(self, decision: _Decision[T]) -> T:
         """Load the completed artifact, waiting for its owner if necessary."""
         while True:
             with self.storage.transaction() as records:
@@ -294,30 +272,16 @@ class _Coordinator:
                         if gpu and not self._gpu_count:
                             raise ValueError("GPU tasks require n_gpu_jobs > 0")
                         renew = await capacity.enter_async_context(self._slots.reserve(self.lease_seconds, gpu=gpu))
-                    decision = self.acquire(prepared)
+                    decision = self._acquire(prepared)
                     if decision.acquired:
                         return await self._run(decision, renew)
             try:
-                return await self.result(decision)
+                return await self._result(decision)
             except ClaimLostError:
                 self._check_active_parents()
                 continue
 
-    async def execute(self, task: BoundTask[T]) -> T:
-        if isinstance(task, _LocalWorkflow):
-            token = active_worker.set(self)
-            try:
-                self._check_active_parents()
-                result = await task._execute()
-                self._check_active_parents()
-                return result
-            finally:
-                active_worker.reset(token)
-        prepared = await asyncio.to_thread(self._prepare, self._resolve(task), self._scope.get(), self._parents.get())
-        key = (prepared.task_id, tuple(p.attempt for p in prepared.parents))
-        return await self._shared_call(key, self._execute, prepared)
-
-    async def _shared_call(self, key, operation, argument, *, shield=True):
+    async def _shared_call(self, key, operation, argument):
         if key not in self._pending:
             future = asyncio.create_task(operation(argument))
             self._pending[key] = future
@@ -329,64 +293,4 @@ class _Coordinator:
 
             future.add_done_callback(finished)
         pending = self._pending[key]
-        return await (asyncio.shield(pending) if shield else pending)
-
-
-class Worker(_Coordinator):
-    """Legacy coordinator supporting implicit persistence and manual claims."""
-
-    def scope(self, key):
-        """Append a stable identity to ordinary tasks prepared inside this block."""
-        return self._enter_scope(("scope", key))
-
-    @contextmanager
-    def _enter_scope(self, key):
-        token = self._scope.set((*self._scope.get(), joblib_hash(key)))
-        try:
-            yield
-        finally:
-            self._scope.reset(token)
-
-    def prepare(self, task: BoundTask[T]) -> PreparedTask[T]:
-        """Prepare a replayable task. Await local workflows directly or use execute()."""
-        if isinstance(task, _LocalWorkflow):
-            raise TypeError("Local workflows require await or Worker.execute().")
-        return self._prepare(self._resolve(task), self._scope.get(), self._parents.get())
-
-    @asynccontextmanager
-    async def subtask(self, name, *, key):
-        """Claim a manual scope. Only the acquired participant executes its body."""
-        async with AsyncExitStack() as stack:
-            stack.enter_context(self._enter_scope(("subtask", name, key)))
-            renew = None
-            if not self._parents.get():
-                renew = await stack.enter_async_context(self._scope_slots.reserve(self.lease_seconds))
-            prepared = self.prepare(BoundTask(_scope_value))
-            decision = self.acquire(prepared)
-            handle = _Subtask(self, decision)
-            if decision.acquired:
-                await stack.enter_async_context(self._maintain(decision, renew))
-                token = self._parents.set((*prepared.parents, decision.record))
-                stack.callback(self._parents.reset, token)
-            else:
-                await stack.aclose()
-            yield handle
-            if decision.acquired and not handle.completed:
-                raise RuntimeError("Acquired subtask exited without complete()")
-
-
-class _Subtask:
-    def __init__(self, worker, decision):
-        self.worker = worker
-        self.decision = decision
-        self.acquired = decision.acquired
-        self.completed = False
-
-    async def complete(self, value):
-        if not self.acquired:
-            raise ValueError("Only the owner may complete a subtask")
-        await self.worker._publish(self.decision, value)
-        self.completed = True
-
-    async def result(self):
-        return await self.worker.result(self.decision)
+        return await asyncio.shield(pending)

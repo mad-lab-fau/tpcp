@@ -19,7 +19,7 @@ from tpcp._async_execution import (
     get_worker_context,
     job_metadata,
 )
-from tpcp._task_worker import _Coordinator, active_worker
+from tpcp._task_worker import _Coordinator
 
 
 @dataclass(frozen=True)
@@ -33,6 +33,7 @@ class TaskPath:
         return tuple(name for name, _ in self.segments)
 
 
+active_worker: ContextVar[Pool | _Inline | None] = ContextVar("active_worker", default=None)
 _EMPTY_PATH = TaskPath()
 _path = ContextVar("task_path", default=_EMPTY_PATH)
 _stream: ContextVar[TaskRun | None] = ContextVar("task_stream", default=None)
@@ -163,6 +164,7 @@ class Pool(_Coordinator):
 
     async def __aenter__(self):
         await super().__aenter__()
+        self._token = active_worker.set(self)
         self._loop = asyncio.get_running_loop()
         return self
 
@@ -174,6 +176,7 @@ class Pool(_Coordinator):
             try:
                 await super().__aexit__(*exc)
             finally:
+                active_worker.reset(self._token)
                 self._loop = None
 
     def submit(self, task, *, descendants="auto"):
