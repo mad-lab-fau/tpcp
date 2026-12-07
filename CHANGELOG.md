@@ -6,14 +6,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## [3.6.0] - 2026-12-07
+
 ### Added
 
 - Added `tpcp.validate.train_test_split(splitter, dataset)` to return train and test group labels from a
   native splitter configured with exactly one fold.
+  (https://github.com/mad-lab-fau/tpcp/pull/170)
 - Added optional `train_selector` and `test_selector` callbacks to `DatasetSplitter` to select subsets after
   groupwise fold assignment. Each callback receives only its assigned side, and selecting labels outside that
   side raises `ValueError`. Both default to `None`, preserving the existing assignments.
   (https://github.com/mad-lab-fau/tpcp/pull/171)
+
+- Added a clinical evaluation walkthrough that compares hospital-only and hospital-plus-home training
+  on home recordings from held-out participants.
+  (https://github.com/mad-lab-fau/tpcp/pull/170)
 
 ### Changed
 
@@ -23,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   search grid remain training parameters unless explicitly declared pure on the pipeline or passed by name.
   Existing `True` users whose pipeline training uses a child's pure parameters should override those annotations
   on the pipeline or pass an explicit list to retain top-level-only discovery.
+  (https://github.com/mad-lab-fau/tpcp/pull/170)
 
 ## [3.5.0] - 2026-10-21
 
