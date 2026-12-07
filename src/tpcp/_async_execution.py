@@ -32,7 +32,12 @@ _Result_co = TypeVar("_Result_co", covariant=True)
 
 @dataclass(frozen=True)
 class Job(Generic[_Result_co]):
-    """Describe a worker call and its metadata without reserving function keywords."""
+    """Describe a worker call for :func:`tpcp.aio.parallel.run_in_worker`.
+
+    func receives args and kwargs. Supply args as a callable to prepare positional
+    arguments at dispatch. metadata augments the enclosing job metadata. resource
+    selects a CPU or GPU slot. pass_context prepends the worker context to args.
+    """
 
     func: Callable[..., Any]
     args: tuple[Any, ...] | Callable[[], tuple[Any, ...]] = ()
@@ -44,7 +49,10 @@ class Job(Generic[_Result_co]):
 
 @dataclass(frozen=True)
 class TaskConfig:
-    """Scheduling requirements declared by an action before execution."""
+    """Inspect the kind ("worker" or "workflow") and resource of a bound call.
+
+    resource is None for workflows, which normally run on the coordinator.
+    """
 
     kind: Literal["worker", "workflow"]
     resource: Literal["cpu", "gpu"] | None
@@ -58,6 +66,7 @@ class BoundTask(Job[_Result_co]):
     tasks await an async callable on the coordinating event loop, where it can
     compose further tasks. Constructing either kind performs no computation.
     Arguments are bound by reference, as with ``joblib.delayed``.
+    See :class:`tpcp.aio.parallel.Task` for the argument and scheduling fields.
     """
 
     func: Callable[..., _Result_co | Awaitable[_Result_co]]
@@ -79,13 +88,21 @@ class BoundTask(Job[_Result_co]):
         return TaskConfig(self.kind, self.resource if self.kind == "worker" else None)
 
     def as_checkpoint(self):
-        """Return a lazy checkpoint at this call's logical path."""
+        """Return a copy whose result is stored under the pool run ID and full keyed path.
+
+        Use a pool with filesystem Memory. Cached calls and actions that update
+        coordinator state cannot be checkpointed. See :doc:`/guides/async_tasks`.
+        """
         if isinstance(self, _LocalWorkflow) or self.cached:
             raise TypeError("This task cannot be checkpointed.")
         return replace(self, checkpoint=True)
 
     def as_generator(self, *, flat=True):
-        """Open a stream of ready children from this execution."""
+        """Inspect ready children in an async context manager.
+
+        With flat=True, submitted workflows offer descendants in the same stream.
+        With flat=False, only immediate children appear. See :class:`tpcp._task_pool.TaskRun`.
+        """
         from tpcp._task_pool import TaskRun
 
         return TaskRun(self, flat)
@@ -117,7 +134,30 @@ R = TypeVar("R")
 
 
 class Task(BoundTask[T]):
-    """Configure a lazy call. Bind the function arguments with a second call."""
+    """Configure a lazy call. Bind function arguments with a second call.
+
+    Parameters
+    ----------
+    func
+        Synchronous worker function or coroutine function coordinating child tasks.
+    args, kwargs
+        Initial positional and keyword arguments. A callable supplying args runs at execution.
+    metadata
+        Fields added to the surrounding :func:`tpcp.aio.parallel.job_metadata` scope.
+    resource
+        CPU or GPU worker slot ("cpu" or "gpu").
+    pass_context
+        Pass the worker context as the first argument of a worker function.
+    kind
+        Override the inferred "workflow" or "worker" kind.
+    cached
+        Use joblib function caching. See :func:`tpcp.aio.parallel.CachedTask`.
+    name, key
+        Path segment identifying this call. Name defaults to the callable's qualified name.
+        Supply a stable key to distinguish repeated siblings on checkpoint paths.
+    checkpoint
+        Persist by logical path. See :meth:`tpcp.aio.parallel.BoundTask.as_checkpoint`.
+    """
 
     @overload
     def __new__(
@@ -207,13 +247,23 @@ def CachedTask(func: Callable[P, T], *, resource: Resource = ...) -> _TaskFactor
 
 
 def CachedTask(func, *, resource: Resource = "cpu") -> _TaskFactory:  # noqa: N802
-    """Coordinate a function using its original joblib Memory cache entry."""
+    """Bind calls to func using its joblib Memory cache identity across run IDs.
+
+    Set resource to "cpu" or "gpu" for a worker function. Await the bound call
+    inside a :class:`tpcp.aio.parallel.Pool` configured with filesystem Memory.
+    """
     return cast("_TaskFactory", replace(Task(func, resource=resource), cached=True))
 
 
 @dataclass(frozen=True)
 class WorkerContext:
-    """Identity, assigned device and metadata for one worker call."""
+    """Identity, assigned device and metadata for one worker call.
+
+    worker_id and pid identify the process. gpu_id is the assigned device for
+    a GPU resource and None for CPU work. job_id identifies the call. batch_id,
+    zero-based batch_index and batch_size locate it within its dispatched batch.
+    metadata contains the merged workflow and call fields.
+    """
 
     worker_id: str
     pid: int
@@ -228,7 +278,12 @@ class WorkerContext:
 
 @dataclass(frozen=True)
 class JobEvent:
-    """A job lifecycle notification delivered on the coordinating event-loop thread."""
+    """A job lifecycle notification delivered on the coordinating event-loop thread.
+
+    job_id identifies the call across status changes. metadata and resource
+    describe the request. worker is available for results returned by a worker.
+    A started event marks admission to batch preparation.
+    """
 
     job_id: int
     status: Literal["queued", "started", "completed", "failed", "cancelled"]
@@ -257,7 +312,10 @@ def get_job_metadata() -> dict[str, Any]:
 
 
 def get_worker_context() -> WorkerContext:
-    """Read the current job's worker identity, assigned GPU and metadata."""
+    """Read the current worker identity, assigned GPU and metadata.
+
+    Raises RuntimeError outside a worker job.
+    """
     context = _current_worker_context.get()
     if context is None:
         raise RuntimeError("Worker context is only available inside a worker job.")
@@ -777,9 +835,10 @@ async def _run_local_call(func, /, *args, **kwargs):
 
 
 async def run_in_worker(func: Callable[..., T] | Job[T], /, *args: Any, **kwargs: Any) -> T:
-    """Await a leaf job in the active :func:`execution_context` pool.
+    """Await a leaf job in the active :func:`tpcp.aio.parallel.execution_context` pool.
 
-    Result and side-channel merging happen in the calling event loop. Cancelling
+    Pass a callable with args and kwargs, or a :class:`tpcp.aio.parallel.Job`
+    with arguments already bound. Result and side-channel merging happen in the calling event loop. Cancelling
     the await does not interrupt a job already running in a worker process.
     """
     if isinstance(func, BoundTask):

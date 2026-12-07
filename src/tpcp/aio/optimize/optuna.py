@@ -27,7 +27,11 @@ _registry_lock = Lock()
 
 class _Study(_StudyOptimizer[PipelineT, DatasetT], BaseOptimize[PipelineT, DatasetT]):
     def optimize(self, dataset: DatasetT, *, resource=None, **kwargs: Any) -> BoundTask[Self]:
-        """Bind a fresh serial study execution using the configured storage."""
+        """Bind a serial study on dataset, forwarding kwargs to optimization.
+
+        Set resource to "cpu" and configure n_jobs=1. The study runs in a local
+        thread so callbacks and storage remain accessible.
+        """
         return _LocalWorkflow(self._execute_study)(dataset, resource or _optimization_resource.get(), kwargs)
 
     async def _execute_study(self, dataset, resource, kwargs):

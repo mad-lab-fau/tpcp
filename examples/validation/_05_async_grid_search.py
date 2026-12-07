@@ -60,7 +60,7 @@ async def main():
         return_optimized="score",
         progress_bar=True,
     )
-    # Binding an effect is lazy; its config can be inspected before execution.
+    # Inspect the bound task before scheduling it.
     effect = cross_validate(
         search, NumberDataset(), scoring=score, cv=2, return_optimizer=True
     )

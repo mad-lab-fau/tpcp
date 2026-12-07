@@ -86,15 +86,17 @@ worker, such as GridSearchCV and OptunaSearch, still require synchronous score
 functions and pipelines. See :doc:`algorithm_and_pipeline` for native async
 pipeline actions.
 
+.. currentmodule:: tpcp.aio.validate
+
 .. autosummary::
    :toctree: generated/aio
    :template: class_with_private.rst
 
-    tpcp.aio.validate.Scorer
+    Scorer
 
 .. autosummary::
    :toctree: generated/aio
    :template: function.rst
 
-    tpcp.aio.validate.validate
-    tpcp.aio.validate.cross_validate
+    validate
+    cross_validate

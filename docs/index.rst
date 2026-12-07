@@ -13,6 +13,8 @@ tpcp Docu Overview
    auto_examples/index.rst
    Changelog <CHANGELOG.md>
 
+For experimental async workflows, start with :doc:`guides/async_tasks`.
+
 Indices and Tables
 ==================
 

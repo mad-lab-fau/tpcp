@@ -27,15 +27,18 @@ class BaseOptimize(_Optimizer[PipelineT, DatasetT], Algorithm):
     """Base for optimizers whose optimize action binds a task."""
 
     def optimize(self, dataset: DatasetT, **kwargs: Any) -> BoundTask[Self]:
-        """Bind the optimization action for this dataset."""
+        """Bind optimization on dataset with optimizer-specific kwargs. Await the task for the fitted optimizer."""
         raise NotImplementedError
 
     def run(self, datapoint: DatasetT, *, resource: Literal["cpu", "gpu"] = "cpu") -> BoundTask[PipelineT]:
-        """Bind prediction with the fitted pipeline."""
+        """Bind prediction on datapoint with the fitted pipeline in a CPU or GPU resource slot."""
         return self.action(self._predict, datapoint, resource, False)
 
     def safe_run(self, datapoint: DatasetT, *, resource: Literal["cpu", "gpu"] = "cpu") -> BoundTask[PipelineT]:
-        """Bind prediction with the fitted pipeline's action checks."""
+        """Bind checked prediction on datapoint in a CPU or GPU resource slot.
+
+        See :meth:`tpcp.aio.optimize.BaseOptimize.run` for the unchecked action.
+        """
         return self.action(self._predict, datapoint, resource, True)
 
     async def _predict(self, datapoint, resource, safe):
@@ -56,7 +59,7 @@ class DummyOptimize(_DummyOptimize[PipelineT, DatasetT], BaseOptimize[PipelineT,
     """Clone the pipeline without fitting it."""
 
     def optimize(self, dataset: DatasetT, **kwargs: Any) -> BoundTask[Self]:
-        """Bind a workflow that clones the configured pipeline."""
+        """Bind a workflow that records dataset and clones the pipeline. kwargs are forwarded to DummyOptimize."""
         return _LocalWorkflow(self._run)(dataset, kwargs)
 
     async def _run(self, dataset, kwargs):
@@ -73,7 +76,10 @@ class Optimize(_Optimize[OptimizablePipelineT, DatasetT], BaseOptimize[Optimizab
     def optimize(
         self, dataset: DatasetT, *, resource: Literal["cpu", "gpu"] | None = None, **kwargs: Any
     ) -> BoundTask[Self]:
-        """Bind a worker fit and apply its results to this instance when awaited."""
+        """Fit on dataset with the supplied optimization kwargs when awaited.
+
+        resource selects a CPU or GPU slot, defaulting to the enclosing optimization resource.
+        """
         return _LocalWorkflow(self._run)(dataset, resource or _optimization_resource.get(), kwargs)
 
     async def _run(self, dataset, resource, kwargs):
@@ -100,7 +106,7 @@ class GridSearch(_GridSearch[PipelineT, DatasetT], BaseOptimize[PipelineT, Datas
     """Search a parameter grid using the current async worker pool.
 
     Configuration and results follow :class:`tpcp.optimize.GridSearch`.
-    Set concurrency on the execution context or worker.
+    Set concurrency on :class:`tpcp.aio.parallel.Pool`.
     """
 
     def optimize(
@@ -108,8 +114,8 @@ class GridSearch(_GridSearch[PipelineT, DatasetT], BaseOptimize[PipelineT, Datas
     ) -> BoundTask[Self]:
         """Bind an async optimization workflow without executing it.
 
-        Await the returned effect inside :func:`tpcp.parallel.execution_context`.
-        Candidates share its pool and run serial scoring within each worker.
+        Await the bound task inside :class:`tpcp.aio.parallel.Pool`.
+        Candidates score dataset serially in each worker. Extra kwargs are ignored.
         ``resource="gpu"`` requests both GPU and CPU slots. ``progress_bar``
         shows candidate completion; synchronous ``n_jobs`` is ignored. Selection
         and result attributes are applied to this instance on the main thread.
@@ -119,17 +125,6 @@ class GridSearch(_GridSearch[PipelineT, DatasetT], BaseOptimize[PipelineT, Datas
         return _LocalWorkflow(self._run_search)(dataset, resource=resource, **kwargs)
 
     async def _run_search(self, dataset: DatasetT, *, resource: Literal["cpu", "gpu"] = "cpu", **_: Any) -> Self:
-        """Run experimental async GridSearch in the active execution context.
-
-        Candidate evaluations share the context's pool with enclosing async CV
-        folds. The execution context controls pool concurrency; synchronous
-        ``n_jobs`` and ``pre_dispatch`` settings are ignored. ``progress_bar``
-        displays candidate completions using tqdm.
-        ``resource="gpu"`` requires both a GPU slot and a CPU/process slot.
-        Scorers run serially inside each candidate job to avoid nested pools.
-        Results are stored on this instance in the calling event loop.
-        Failures propagate as an ``ExceptionGroup`` from the task group.
-        """
         self.dataset = dataset
         scoring = _serial_scorer(self.pipeline, self.scoring)
 
@@ -243,7 +238,10 @@ class GridSearchCV(_GridSearchCV[OptimizablePipelineT, DatasetT], BaseOptimize[O
     def optimize(
         self, dataset: DatasetT, *, resource: Literal["cpu", "gpu"] | None = None, **kwargs: Any
     ) -> BoundTask[Self]:
-        """Bind fold fits, candidate scoring and optional final refitting."""
+        """Bind fold fits, candidate scoring and optional final refitting on dataset.
+
+        resource selects the CPU or GPU slots for worker calls. kwargs are optimization arguments.
+        """
         return _LocalWorkflow(self._run, name="grid_search_cv")(
             dataset, resource or _optimization_resource.get(), kwargs
         )

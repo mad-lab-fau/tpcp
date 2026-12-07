@@ -36,7 +36,10 @@ class IterationRow(Generic[_Input, _Result]):
     def subiterate(
         self, items: Iterable[_Child], *, name: str, context: dict[str, Any] | None = None
     ) -> Iterator[IterationRow[_Child, _Result]]:
-        """Collect child rows relative to this row for the existing aggregators."""
+        """Yield writable child rows for items, recording each under iteration name.
+
+        Each record receives a copy of context for use by result aggregators.
+        """
         if not is_dataclass(self.result):
             raise TypeError("Child rows require a result dataclass.")
         for item in items:
@@ -83,6 +86,11 @@ class _Iteration(Generic[_Input, _Result]):
         resource: Literal["cpu", "gpu"] = "cpu",
     ) -> None:
         """Map one callable over rows and collect its returned results in input order.
+
+        Call map before consuming the iteration. For each row, function must return
+        an instance of the result dataclass. The name identifies its task path.
+        max_pending bounds the number of submitted rows awaiting collection.
+        resource selects the CPU or GPU slot for synchronous functions.
 
         Supply a stable key selector for checkpoint identity. Otherwise the input
         position is used. Synchronous callables run in worker processes. Async
@@ -156,5 +164,8 @@ class TypedIterator(BaseTypedIterator[_Input, _Result], _TypedIterator[_Input, _
     """Collect typed results using either ordinary iteration or task-based mapping."""
 
     def iterate(self, iterable: Iterable[_Item]) -> _Iteration[_Item, _Result]:
-        """Return a lazy iteration over the supplied inputs."""
+        """Return a lazy iteration over iterable.
+
+        Consume rows directly or await :meth:`tpcp.aio.misc._Iteration.map` before iteration.
+        """
         return self._iterate(iterable)

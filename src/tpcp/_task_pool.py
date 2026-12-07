@@ -24,12 +24,13 @@ from tpcp._task_worker import _Coordinator
 
 @dataclass(frozen=True)
 class TaskPath:
-    """Names and keys from the root call to an admitted task."""
+    """Store segments as ordered (name, key) pairs from the root call to this task."""
 
     segments: tuple = ()
 
     @property
     def levels(self):
+        """Return the names in root-to-leaf order, omitting keys."""
         return tuple(name for name, _ in self.segments)
 
 
@@ -53,6 +54,8 @@ def _task_diagnostics(task):
 
 
 class Step:
+    """A ready child call with its bound task, keyed path and inherited metadata."""
+
     def __init__(self, task, stream):
         self.task = task
         self.path = _path.get()
@@ -66,12 +69,15 @@ class Step:
         self._pool = active_worker.get()
 
     def as_checkpoint(self):
+        """Select checkpoint persistence before submitting this offer to its pool."""
         return _CheckpointStep(self)
 
     def as_generator(self, *, flat=True):
+        """Consume this offer in a child stream. Set flat=False to offer only immediate children."""
         return TaskRun(self, flat)
 
     def start(self, pool, task, stream, descendants):
+        """Start task in its captured context for pool, forwarding stream and descendants policy."""
         if self._pool is not pool:
             raise ValueError("Submit a step to its originating Pool.")
         if self._claimed or self._reply.done() or self._stream.closed:
@@ -106,10 +112,13 @@ class _CheckpointStep:
         self.metadata = step.metadata
 
     def as_generator(self, *, flat=True):
+        """Consume this offer in a child stream. Set flat=False to offer only immediate children."""
         return TaskRun(self, flat)
 
 
 class TaskRun:
+    """Async context and iterator returned by :meth:`tpcp.aio.parallel.BoundTask.as_generator`."""
+
     def __init__(self, root, flat):
         self.root = root
         self.flat = flat
@@ -164,7 +173,20 @@ class TaskRun:
 
 
 class Pool(_Coordinator):
-    """Schedule workflows locally and leaves in the shared process pool."""
+    """Schedule workflows locally and leaves in the shared process pool.
+
+    Parameters
+    ----------
+    memory
+        Filesystem joblib Memory for cached calls and checkpoints.
+    storage
+        Transactional claim store. Defaults to a private in-memory store.
+    run_id
+        Namespace for checkpoint paths. Change it when a path denotes different work.
+    **options
+        Scheduling options from :func:`tpcp.aio.parallel.execution_context` and
+        positive lease_seconds (default 60) for renewable storage claims.
+    """
 
     def __init__(self, memory=None, storage=None, *, run_id="default", **options):
         super().__init__(memory, storage, **options)
@@ -191,7 +213,12 @@ class Pool(_Coordinator):
                 self._loop = None
 
     def submit(self, task, *, descendants="auto"):
-        """Start a bound task or consume a ready offer and return its asyncio handle."""
+        """Schedule task immediately and return its asyncio handle.
+
+        Pass a bound task or an unconsumed step from this pool. Set descendants
+        to "auto" for normal scheduling or "inline" to run a workflow and its
+        children in one worker. See :doc:`/guides/async_tasks` for restrictions.
+        """
         return self._submit(task, None, descendants)
 
     def _submit(self, task, stream, descendants):
@@ -215,6 +242,7 @@ class Pool(_Coordinator):
         return handle
 
     async def execute(self, task):
+        """Await a bound task, offering it to the active stream when present."""
         return await self._admit(task, _stream.get(), "auto", offer=True)
 
     async def _admit(self, task, stream, descendants, *, offer):

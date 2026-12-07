@@ -62,11 +62,17 @@ def cross_validate(
 ) -> BoundTask:
     """Bind a lazy cross-validation workflow; await it inside an execution context.
 
+    optimizable is cloned for each training split of dataset. cv accepts the
+    splitters supported by :func:`tpcp.validate.cross_validate`. optimize_params
+    supplies keyword arguments to each fit. scoring evaluates the held-out
+    data. Enable return_train_score to evaluate the training split as well,
+    and return_optimizer to retain fitted fold optimizers.
+
     By default, fold workflows run on the coordinator and their leaf jobs share
     one process pool. A task stream can submit a complete fold to one worker.
     ``resource="gpu"`` requests both CPU and GPU slots for leaf jobs.
     ``progress_bar`` shows fold completion; candidate bars follow the search's
-    settings. Scorers run serially within each job. Timings include queue waits.
+    settings. Synchronous scorers run serially within each scoring job. Timings include queue waits.
     See :func:`tpcp.validate.cross_validate` for result fields. Failures from composed jobs
     propagate as an ``ExceptionGroup``.
     """
@@ -174,6 +180,9 @@ class Scorer(_Scorer[Any, DatasetT], Generic[_Pipeline, DatasetT]):
 
     Async score functions run on the coordinator and can await pipeline actions.
     Synchronous score functions on synchronous pipelines run in the worker pool.
+    See :class:`tpcp.validate.Scorer` for score_func, aggregators and callback
+    parameters. The pool controls concurrency. progress_bar counts successful
+    datapoints as they finish. single_score_callback receives them in dataset order.
     """
 
     if TYPE_CHECKING:
@@ -192,7 +201,7 @@ class Scorer(_Scorer[Any, DatasetT], Generic[_Pipeline, DatasetT]):
         ) -> None: ...
 
     def __call__(self, pipeline: _Pipeline, dataset: DatasetT, *, resource="cpu") -> BoundTask:
-        """Bind per-datapoint scoring and ordered aggregation."""
+        """Bind scoring of pipeline clones over dataset. resource selects the slot for synchronous calls."""
         return _LocalWorkflow(_score_dataset)(self, pipeline, dataset, resource)
 
 
@@ -267,7 +276,13 @@ def validate(
     progress_bar: bool | None = None,
     resource: Literal["cpu", "gpu"] = "cpu",
 ) -> BoundTask:
-    """Evaluate a pipeline and return the regular validation result fields."""
+    """Bind evaluation of pipeline on dataset using scoring.
+
+    Supply a score function or :class:`tpcp.aio.validate.Scorer`. Set progress_bar
+    on a supplied scorer, or pass it here for a function. resource selects the
+    worker slot for synchronous scoring. Await the task for the result fields
+    described by :func:`tpcp.validate.validate`.
+    """
     return _LocalWorkflow(_validate)(pipeline, dataset, scoring, resource, progress_bar)
 
 

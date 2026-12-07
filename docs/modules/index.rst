@@ -16,6 +16,7 @@ This is the API Reference for tpcp.
     Parameter Optimization <optimize>
     Validation and Scoring <validate>
     Miscellaneous Utils <misc>
+    Experimental async tasks <aio>
     Parallel Helpers <parallel>
     Caching <caching>
     Testing <testing>

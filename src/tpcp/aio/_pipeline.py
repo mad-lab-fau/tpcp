@@ -19,7 +19,11 @@ class Algorithm(SyncAlgorithm):
     """Declare action names with _action_methods and bind their async implementation with action()."""
 
     def action(self, method: Callable[P, Awaitable[R]], /, *args: P.args, **kwargs: P.kwargs) -> BoundTask[R]:
-        """Bind a coroutine method that applies results to this instance on every execution."""
+        """Bind method with args and kwargs to run on the coordinator on each await.
+
+        Use this for actions that update this instance. They cannot be checkpointed
+        or submitted as an inline root.
+        """
         return _LocalWorkflow(method)(*args, **kwargs)
 
 
@@ -29,11 +33,11 @@ class Pipeline(Algorithm, Generic[DatasetT]):
     _action_methods: ClassVar = ("safe_run", "run")
 
     def run(self, datapoint: DatasetT) -> BoundTask[Self]:
-        """Bind execution on one datapoint."""
+        """Bind execution on datapoint. Await the task to obtain the pipeline with its results."""
         raise NotImplementedError
 
     def safe_run(self, datapoint: DatasetT) -> BoundTask[Self]:
-        """Check parameters and action results around the awaited run."""
+        """Bind :meth:`run` on datapoint with the configured parameter and result checks."""
         return self.action(self._safe_run, datapoint)
 
     async def _safe_run(self, datapoint):
@@ -48,7 +52,11 @@ class OptimizablePipeline(Pipeline[DatasetT]):
     """Implement either optimization action. The other delegates to it."""
 
     def self_optimize(self, dataset: DatasetT, **kwargs) -> BoundTask[Self]:
-        """Bind training and return the fitted pipeline."""
+        """Bind training on dataset with optimizer-specific kwargs.
+
+        Await the task for the fitted pipeline. The default implementation discards
+        the information returned by :meth:`self_optimize_with_info`.
+        """
         return self.action(self._without_info, dataset, kwargs)
 
     async def _without_info(self, dataset, kwargs):
@@ -58,7 +66,12 @@ class OptimizablePipeline(Pipeline[DatasetT]):
         return fitted
 
     def self_optimize_with_info(self, dataset: DatasetT, **kwargs) -> BoundTask[tuple[Self, Any]]:
-        """Bind training and return the fitted pipeline and optimization information."""
+        """Bind training on dataset with optimizer-specific kwargs.
+
+        Await the task for a pair of fitted pipeline and optimization information.
+        The default implementation calls :meth:`self_optimize` and returns
+        :data:`tpcp.NOTHING` as the information.
+        """
         return self.action(self._with_info, dataset, kwargs)
 
     async def _with_info(self, dataset, kwargs):

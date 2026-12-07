@@ -10,6 +10,12 @@ from weakref import finalize
 
 @dataclass(frozen=True)
 class TaskRecord:
+    """Claim state for task_id, including its status and unique attempt token.
+
+    expires, started and finished are timestamps in seconds since the Unix epoch.
+    finished and the artifact reference are absent while the attempt is running.
+    """
+
     task_id: str
     status: str
     attempt: str
@@ -22,14 +28,21 @@ class TaskRecord:
 class TaskTransaction(Protocol):
     """Read and replace records under one serializable transaction."""
 
-    def get(self, task_id: str) -> TaskRecord | None: ...
-    def put(self, record: TaskRecord) -> None: ...
+    def get(self, task_id: str) -> TaskRecord | None:
+        """Look up task_id, returning None if it has no record."""
+        ...
+
+    def put(self, record: TaskRecord) -> None:
+        """Insert record or replace the record with the same task_id."""
+        ...
 
 
 class TaskStorage(Protocol):
     """Roll back on exception and commit all changes on normal exit."""
 
-    def transaction(self) -> AbstractContextManager[TaskTransaction]: ...
+    def transaction(self) -> AbstractContextManager[TaskTransaction]:
+        """Open an exclusive transaction for reading and updating claim records."""
+        ...
 
 
 _COLUMNS = "task_id, status, attempt, expires, started, finished, artifact"
@@ -60,7 +73,7 @@ def _transaction(connection):
 
 
 class SQLiteTaskStorage:
-    """Coordinate local processes using a SQLite file."""
+    """Coordinate local processes using a SQLite file at path. Share the artifact directory as well."""
 
     def __init__(self, path):
         self.path = path
@@ -69,6 +82,7 @@ class SQLiteTaskStorage:
 
     @contextmanager
     def transaction(self):
+        """Yield a transaction and commit on success or roll back on error."""
         with closing(sqlite3.connect(self.path, timeout=60)) as connection, _transaction(connection) as records:
             yield records
 
@@ -84,5 +98,6 @@ class InMemoryTaskStorage:
 
     @contextmanager
     def transaction(self):
+        """Yield a transaction and commit on success or roll back on error."""
         with self._lock, _transaction(self._connection) as records:
             yield records

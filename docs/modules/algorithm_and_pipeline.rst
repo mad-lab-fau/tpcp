@@ -41,17 +41,19 @@ the concrete subclass in generic code.
 Async actions
 -------------
 
+.. currentmodule:: tpcp.aio
+
 .. autosummary::
    :toctree: generated/aio
    :template: class_with_private.rst
 
-    tpcp.aio.Algorithm
-    tpcp.aio.Pipeline
-    tpcp.aio.OptimizablePipeline
+    Algorithm
+    Pipeline
+    OptimizablePipeline
 
 To compose native async actions, subclass ``Algorithm``,
 ``Pipeline`` or ``OptimizablePipeline`` from tpcp.aio. Declare action names on an
-algorithm with _action_methods. Pipelines already declare ``safe_run`` and run.
+algorithm with ``_action_methods``. Pipelines already declare ``safe_run`` and ``run``.
 Bind a coordinator method with ``self.action`` and await worker tasks inside it.
 
 .. code-block:: python

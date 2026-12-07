@@ -29,4 +29,5 @@ Other Information
     :maxdepth: 1
 
     sklearn_differences
+    async_tasks
     multiprocessing_caveats

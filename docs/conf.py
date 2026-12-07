@@ -201,3 +201,15 @@ linkcode_resolve = make_linkcode_resolve(
     "tpcp",
     "https://github.com/mad-lab-fau/tpcp/blob/{revision}/src/{package}/{path}#L{lineno}",
 )
+
+
+def _qualify_async_optimizer(_app, _what, name, _obj, _options, signature, return_annotation):
+    # The optimizer is imported only for type checking. Sphinx otherwise links the synchronous class.
+    if name == "tpcp.aio.validate.cross_validate" and signature:
+        return re.sub(r"(?<![\w.])BaseOptimize\b", "tpcp.aio.optimize.BaseOptimize", signature), return_annotation
+    return None
+
+
+def setup(app):
+    """Resolve the async optimizer annotation in the public API reference."""
+    app.connect("autodoc-process-signature", _qualify_async_optimizer)
