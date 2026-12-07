@@ -45,15 +45,15 @@ def cross_validate(
 ) -> BoundTask:
     """Bind a lazy cross-validation workflow; await it inside an execution context.
 
-    Fold workflows and optimizer jobs share one process pool. Search
-    selection and results stay on the main thread; scoring runs in workers.
+    By default, fold workflows run on the coordinator and their leaf jobs share
+    one process pool. A task stream can submit a complete fold to one worker.
     ``resource="gpu"`` requests both CPU and GPU slots for leaf jobs.
     ``progress_bar`` shows fold completion; candidate bars follow the search's
     settings. Scorers run serially within each job. Timings include queue waits.
     See :func:`tpcp.validate.cross_validate` for result fields. Failures from composed jobs
     propagate as an ``ExceptionGroup``.
     """
-    return _LocalWorkflow(_cross_validate_async)(
+    return Task(_cross_validate_async, name="cross_validate", resource=resource)(
         optimizable,
         dataset,
         scoring=scoring,
@@ -82,52 +82,66 @@ async def _cross_validate_async(
     scorer = _serial_scorer(optimizable.pipeline, scoring)
     splits = list(_normalize_splitter(cv).split(cast("Dataset", dataset)))
 
-    async def evaluate_fold(index, train_labels, test_labels):
-        optimizer = optimizable.clone()
-        train = dataset.get_subset(group_labels=train_labels)
-        test = dataset.get_subset(group_labels=test_labels)
-        with job_metadata(cv_fold=index), warning_error_context("cv_fold", {"i": index}):
-            start = time.perf_counter()
-            with warning_error_context("optimize", {"data_labels": train.group_labels}):
-                parameters = dict(optimize_params or {})
-                token = _optimization_resource.set(resource)
-                try:
-                    optimizer = await optimizer.optimize(train, **parameters)
-                finally:
-                    _optimization_resource.reset(token)
-            optimize_time = time.perf_counter() - start
-            score_start = time.perf_counter()
-            result: dict[str, Any] = {"debug__optimize_time": optimize_time}
-            scoring_sets = [("test", test)]
-            if return_train_score:
-                scoring_sets.append(("train", train))
-            for prefix, subset in scoring_sets:
-                with (
-                    job_metadata(stage=f"{prefix}_score"),
-                    warning_error_context(f"{prefix}_score", {"data_labels": subset.group_labels}),
-                ):
-                    scores = cast(
-                        "dict[str, Any]",
-                        await Task(_score, resource=resource)(
-                            optimizer.optimized_pipeline_, cast("Dataset", subset), scorer, None
-                        ),
-                    )
-                result[f"{prefix}__scores"] = scores["scores"]
-                result[f"{prefix}__single__scores"] = scores["single__scores"]
-            result["debug__score_time"] = time.perf_counter() - score_start
-            result["train__data_labels"] = train.group_labels
-            result["test__data_labels"] = test.group_labels
-            if return_optimizer:
-                result["optimizer"] = optimizer
-            return result
-
     results = await _gather_with_progress(
-        (evaluate_fold(i, train, test) for i, (train, test) in enumerate(splits)),
+        (
+            Task(_evaluate_fold, name="fold", key=i, resource=resource)(
+                i,
+                optimizable,
+                dataset.get_subset(group_labels=train),
+                dataset.get_subset(group_labels=test),
+                scorer,
+                optimize_params,
+                return_train_score,
+                return_optimizer,
+                resource,
+            )
+            for i, (train, test) in enumerate(splits)
+        ),
         total=len(splits),
         desc="CV Folds",
         progress_bar=progress_bar,
     )
     return _format_cv_results(results)
+
+
+async def _evaluate_fold(
+    index, optimizable, train, test, scorer, optimize_params, return_train_score, return_optimizer, resource
+):
+    optimizer = optimizable.clone()
+    with job_metadata(cv_fold=index), warning_error_context("cv_fold", {"i": index}):
+        start = time.perf_counter()
+        with warning_error_context("optimize", {"data_labels": train.group_labels}):
+            parameters = dict(optimize_params or {})
+            token = _optimization_resource.set(resource)
+            try:
+                optimizer = await optimizer.optimize(train, **parameters)
+            finally:
+                _optimization_resource.reset(token)
+        optimize_time = time.perf_counter() - start
+        score_start = time.perf_counter()
+        result: dict[str, Any] = {"debug__optimize_time": optimize_time}
+        scoring_sets = [("test", test)]
+        if return_train_score:
+            scoring_sets.append(("train", train))
+        for prefix, subset in scoring_sets:
+            with (
+                job_metadata(stage=f"{prefix}_score"),
+                warning_error_context(f"{prefix}_score", {"data_labels": subset.group_labels}),
+            ):
+                scores = cast(
+                    "dict[str, Any]",
+                    await Task(_score, resource=resource)(
+                        optimizer.optimized_pipeline_, cast("Dataset", subset), scorer, None
+                    ),
+                )
+            result[f"{prefix}__scores"] = scores["scores"]
+            result[f"{prefix}__single__scores"] = scores["single__scores"]
+        result["debug__score_time"] = time.perf_counter() - score_start
+        result["train__data_labels"] = train.group_labels
+        result["test__data_labels"] = test.group_labels
+        if return_optimizer:
+            result["optimizer"] = optimizer
+        return result
 
 
 class Scorer(_Scorer[PipelineT, DatasetT]):

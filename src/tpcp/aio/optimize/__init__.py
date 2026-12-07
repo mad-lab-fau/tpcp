@@ -185,71 +185,98 @@ def _score_fold(pipeline, pure, scorer, train, test, return_train):
     return result
 
 
+async def _evaluate_search_fold(
+    split, optimizer, train, test, pairs, share_fits, scorer, return_train, resource, kwargs
+):
+    fit_jobs = {}
+    groups = []
+    for candidate, (hyper, pure_params) in enumerate(pairs):
+        names = tuple(sorted(_prefix_para_dict(pure_params) or {}))
+        group = custom_hash((hyper, names)) if share_fits else candidate
+        groups.append(group)
+        if group not in fit_jobs:
+            fit_jobs[group] = Task(
+                _fit_fold, resource=resource, metadata={"cv_fold": split, "parameter_candidate": candidate}
+            )(optimizer.clone(), train, hyper, names, kwargs)
+
+    fitted = dict(
+        zip(
+            fit_jobs,
+            await _gather_with_progress(
+                fit_jobs.values(), total=len(fit_jobs), desc="Fit candidates", progress_bar=False
+            ),
+            strict=True,
+        )
+    )
+
+    train_labels = train.group_labels
+    test_labels = test.group_labels
+
+    async def score(candidate, group):
+        pipeline, fit_time = fitted[group]
+        with job_metadata(parameter_candidate=candidate, cv_fold=split):
+            scores = await Task(_score_fold, resource=resource)(
+                pipeline, pairs[candidate][1], scorer, train, test, return_train
+            )
+        return (
+            candidate,
+            split,
+            {
+                **scores,
+                "debug__optimize_time": fit_time,
+                "train__data_labels": train_labels,
+                "test__data_labels": test_labels,
+            },
+        )
+
+    return await _gather_with_progress(
+        (score(i, group) for i, group in enumerate(groups)),
+        total=len(groups),
+        desc="Score candidates",
+        progress_bar=False,
+    )
+
+
 class GridSearchCV(_GridSearchCV[OptimizablePipelineT, DatasetT], BaseOptimize[OptimizablePipelineT, DatasetT]):
-    """Score candidate/fold pairs on the shared worker pool and refit the winner."""
+    """Evaluate the candidates within each fold, select a winner and optionally refit it."""
 
     def optimize(
         self, dataset: DatasetT, *, resource: Literal["cpu", "gpu"] | None = None, **kwargs: Any
     ) -> BoundTask[Self]:
         """Bind fold fits, candidate scoring and optional final refitting."""
-        return _LocalWorkflow(self._run)(dataset, resource or _optimization_resource.get(), kwargs)
+        return _LocalWorkflow(self._run, name="grid_search_cv")(
+            dataset, resource or _optimization_resource.get(), kwargs
+        )
 
     async def _run(self, dataset, resource, kwargs):
         self.dataset = dataset
         vars(self).pop("optimization_info_", None)
         scorer = _serial_scorer(self.pipeline, self.scoring)
-        n_splits, optimizer, pure, parameters, pairs, splits = self._plan(dataset)
+        _, optimizer, _, parameters, pairs, splits = self._plan(dataset)
+        n_splits = len(splits)
 
-        folds = [
-            (dataset.get_subset(group_labels=train), dataset.get_subset(group_labels=test)) for train, test in splits
-        ]
-        # A pure parameter's value affects scoring only. Its name matters for the safety check.
-        fit_jobs = {}
-        candidate_fits = []
-        for i, (hyper, pure_params) in enumerate(pairs):
-            names = tuple(sorted(_prefix_para_dict(pure_params) or {}))
-            group = custom_hash((hyper, names)) if pure else i
-            for j, (train, _) in enumerate(folds):
-                key = group, j
-                if key not in fit_jobs:
-                    fit_jobs[key] = Task(
-                        _fit_fold, resource=resource, metadata={"cv_fold": j, "parameter_candidate": i}
-                    )(optimizer.clone(), train, hyper, names, kwargs)
-                candidate_fits.append(key)
-        fitted = dict(
-            zip(
-                fit_jobs,
-                await _gather_with_progress(
-                    fit_jobs.values(),
-                    total=len(fit_jobs),
-                    desc="Fit folds",
-                    progress_bar=self.progress_bar,
-                ),
-                strict=True,
-            )
-        )
-
-        async def evaluate(index, key):
-            i, j = divmod(index, len(folds))
-            train, test = folds[j]
-            pipeline, fit_time = fitted[key]
-            with job_metadata(parameter_candidate=i, cv_fold=j):
-                scores = await Task(_score_fold, resource=resource)(
-                    pipeline, pairs[i][1], scorer, train, test, self.return_train_score
+        fold_results = await _gather_with_progress(
+            (
+                Task(_evaluate_search_fold, name="fold", key=j, resource=resource)(
+                    j,
+                    optimizer,
+                    dataset.get_subset(group_labels=train),
+                    dataset.get_subset(group_labels=test),
+                    pairs,
+                    self.pure_parameters is not False,
+                    scorer,
+                    self.return_train_score,
+                    resource,
+                    kwargs,
                 )
-            return {
-                **scores,
-                "debug__optimize_time": fit_time,
-                "train__data_labels": train.group_labels,
-                "test__data_labels": test.group_labels,
-            }
-
-        results = await _gather_with_progress(
-            (evaluate(index, key) for index, key in enumerate(candidate_fits)),
-            total=len(candidate_fits),
-            desc="Split-Para Combos",
+                for j, (train, test) in enumerate(splits)
+            ),
+            total=n_splits,
+            desc="CV Folds",
             progress_bar=self.progress_bar,
         )
+        indexed = {(candidate, split): result for fold in fold_results for candidate, split, result in fold}
+        results = [indexed[i, j] for i in range(len(parameters)) for j in range(n_splits)]
         if self._select(parameters, n_splits, results):
             start = time.perf_counter()
             optimizer.pipeline = self.pipeline.clone().set_params(**self.best_params_).clone()

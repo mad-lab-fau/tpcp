@@ -11,12 +11,12 @@ import pytest
 from joblib import Memory, Parallel, delayed
 from sklearn.model_selection import ParameterGrid
 
-from tests.test_pipelines.conftest import DummyDataset, DummyPipeline
+from tests.test_pipelines.conftest import DummyDataset, DummyOptimizablePipeline, DummyPipeline
 from tpcp.aio.optimize import GridSearch
 from tpcp.aio.validate import cross_validate as aio_cross_validate
 from tpcp.exceptions import TestError as ScoringError
 from tpcp.optimize import GridSearch as SyncGridSearch
-from tpcp.parallel import Job, Worker, execution_context, get_job_metadata, get_worker_context, job_metadata
+from tpcp.parallel import Job, Pool, execution_context, get_job_metadata, get_worker_context, job_metadata
 from tpcp.validate import Scorer, cross_validate, no_agg
 
 
@@ -70,7 +70,7 @@ def test_async_cross_validation_matches_sync(return_train_score, coordinated, tm
     )
 
     async def run():
-        async with Worker(Memory(tmp_path), n_jobs=2) if coordinated else execution_context(n_jobs=2):
+        async with Pool(Memory(tmp_path), n_jobs=2) if coordinated else execution_context(n_jobs=2):
             return await aio_cross_validate(search, DummyDataset(), **kwargs)
 
     actual = asyncio.run(run())
@@ -744,12 +744,12 @@ def test_job_events_use_exact_metadata_across_overlapping_callers():
     assert all(event_metadata == scope_metadata for event_metadata, scope_metadata in observations)
 
 
-def test_grid_search_replays_leaves_on_fresh_instance(tmp_path):
-    """Apply results to each caller while sharing completed candidate scores."""
+def test_grid_search_runs_leaves_on_fresh_instance(tmp_path):
+    """Each caller receives fresh results from ordinary candidate tasks."""
 
     async def scenario():
         events = []
-        async with Worker(Memory(tmp_path), on_job_event=events.append) as worker:
+        async with Pool(Memory(tmp_path), on_job_event=events.append):
             dataset = DummyDataset()
             search = GridSearch(
                 DummyPipeline(), ParameterGrid({"para_1": [0, 2]}), scoring=score_candidate, progress_bar=False
@@ -758,9 +758,9 @@ def test_grid_search_replays_leaves_on_fresh_instance(tmp_path):
             assert await search.optimize(dataset) is search
             count = len(events)
             assert count
-            assert await worker.execute(fresh.optimize(dataset)) is fresh
+            assert await fresh.optimize(dataset) is fresh
             assert fresh.best_params_ == search.best_params_
-            assert len(events) == count
+            assert len(events) == 2 * count
 
     asyncio.run(scenario())
 
@@ -804,19 +804,20 @@ def test_async_actions_fit_and_validate():
     assert optimizer.optimization_info_ == "info"
 
 
-def test_async_grid_search_cv_matches_sync(tmp_path):
+@pytest.mark.parametrize(("share_fits", "fits_per_fold"), [(False, 4), (True, 2)])
+def test_async_grid_search_cv_matches_sync(tmp_path, share_fits, fits_per_fold):
     """Pure-parameter search preserves all non-timing results."""
     from tests.test_pipelines.conftest import DummyOptimizablePipelineWithInfo
     from tpcp.aio.optimize import GridSearchCV
     from tpcp.optimize import GridSearchCV as SyncGridSearchCV
 
     options = {
-        "pipeline": DummyOptimizablePipelineWithInfo(),
-        "parameter_grid": ParameterGrid({"para_1": [0, 2], "para_2": [True]}),
+        "pipeline": DummyOptimizablePipelineWithInfo(para_1=0),
+        "parameter_grid": ParameterGrid([{"para_1": [0, 2, 2], "para_2": [True]}, {"para_2": [True]}]),
         "cv": 2,
         "scoring": score_candidate,
         "return_train_score": True,
-        "pure_parameters": True,
+        "pure_parameters": share_fits,
         "progress_bar": False,
     }
     dataset = DummyDataset()
@@ -824,15 +825,14 @@ def test_async_grid_search_cv_matches_sync(tmp_path):
 
     async def run():
         events = []
-        async with Worker(Memory(tmp_path), n_jobs=2, on_job_event=events.append):
+        async with Pool(Memory(tmp_path), n_jobs=2, on_job_event=events.append):
             search = GridSearchCV(**options)
             await search.optimize(dataset)
-            # Two shared fold fits, four held-out scores and one full-data refit.
-            assert sum(event.status == "completed" for event in events) == 7
+            assert sum(event.status == "completed" for event in events) == 2 * (fits_per_fold + 4) + 1
             count = len(events)
             fresh = search.clone()
             assert await fresh.optimize(dataset) is fresh
-            assert len(events) == count
+            assert len(events) == 2 * count
             return fresh
 
     actual = asyncio.run(run())
@@ -869,8 +869,8 @@ def test_async_pipeline_action_discovery_and_safety():
     asyncio.run(run())
 
 
-def test_worker_replays_scores_and_calls_callbacks_in_order(tmp_path):
-    """Cached datapoint results still invoke every callback on each await."""
+def test_pool_runs_scores_and_calls_callbacks_in_order(tmp_path):
+    """Both evaluations invoke every callback in dataset order."""
     from tpcp.aio.validate import Scorer as AsyncScorer
 
     steps = []
@@ -882,7 +882,7 @@ def test_worker_replays_scores_and_calls_callbacks_in_order(tmp_path):
     task = scorer(DummyPipeline(para_1=2), DummyDataset())
 
     async def run():
-        async with Worker(Memory(tmp_path), n_jobs=2):
+        async with Pool(Memory(tmp_path), n_jobs=2):
             assert await task == await task
 
     asyncio.run(run())
@@ -897,7 +897,7 @@ def test_async_cv_dummy_optimizer(tmp_path):
     search = DummyOptimize(DummyPipeline(para_1=2))
 
     async def run():
-        async with Worker(Memory(tmp_path), n_jobs=1):
+        async with Pool(Memory(tmp_path), n_jobs=1):
             return await aio_cross_validate(
                 search, DummyDataset(), cv=2, scoring=score_candidate, return_optimizer=True
             )
@@ -971,3 +971,103 @@ def test_async_scorer_delivers_prefix_before_failure(monkeypatch, callback_fails
     assert steps == [(0, (10,))]
     if callback_fails:
         assert sorted(cancelled) == [1, 2, 3, 4]
+
+
+class _ProcessPipeline(DummyOptimizablePipeline):
+    def self_optimize(self, dataset, **kwargs):  # noqa: ARG002
+        self.optimized = os.getpid()
+        return self
+
+
+def _score_in_fit_process(pipeline, datapoint):
+    assert pipeline.optimized == os.getpid()
+    return score_candidate(pipeline, datapoint)
+
+
+@pytest.mark.parametrize("inline", [False, True])
+def test_nested_cv_stream_schedules_inner_folds(inline):
+    """Offer all 3 x 5 inner folds and preserve the scores for either scheduling policy."""
+    import pandas as pd
+
+    from tpcp.aio.optimize import GridSearchCV
+    from tpcp.optimize import GridSearchCV as SyncGridSearchCV
+
+    dataset = DummyDataset(subset_index=pd.DataFrame({"value": range(12)}))
+    options = {
+        "pipeline": _ProcessPipeline(),
+        "parameter_grid": ParameterGrid({"para_1": [2, 6]}),
+        "cv": 5,
+        "scoring": _score_in_fit_process if inline else score_candidate,
+        "progress_bar": False,
+    }
+    outer = {"scoring": score_candidate, "cv": 3, "return_optimizer": True, "progress_bar": False}
+    expected = cross_validate(SyncGridSearchCV(**options), dataset, **outer)
+    inner_path = ("cross_validate", "fold", "grid_search_cv", "fold")
+    selected = []
+    leaf_count = 0
+
+    async def run():
+        nonlocal leaf_count
+        resource = "gpu" if inline else "cpu"
+        events = []
+        cv = aio_cross_validate(GridSearchCV(**options), dataset, resource=resource, **outer)
+        async with (
+            Pool(n_jobs=2 if inline else 1, n_gpu_jobs=int(inline), on_job_event=events.append) as pool,
+            cv.as_generator() as stream,
+        ):
+            async for step in stream:
+                if step.path.levels == inner_path:
+                    selected.append((step.path.segments[1][1], step.path.segments[3][1]))
+                    if inline:
+                        pool.submit(step, descendants="inline")
+                        continue
+                if step.path.levels[:4] == inner_path and step.task.kind == "worker":
+                    leaf_count += 1
+                pool.submit(step)
+            result = await stream.result()
+        completed = [event for event in events if event.status == "completed"]
+        # Each outer fold also refits its winner and scores the held-out data.
+        assert len(completed) == (15 if inline else 60) + 2 * 3
+        assert all(event.resource == resource and event.worker.pid != os.getpid() for event in completed)
+        return result
+
+    actual = asyncio.run(asyncio.wait_for(run(), timeout=60))
+    assert sorted(selected) == [(outer_i, inner_i) for outer_i in range(3) for inner_i in range(5)]
+    assert leaf_count == (0 if inline else 60)
+    np.testing.assert_equal(actual["test__agg__score"], expected["test__agg__score"])
+    for actual_search, expected_search in zip(actual["optimizer"], expected["optimizer"], strict=True):
+        assert actual_search.best_params_ == expected_search.best_params_
+        np.testing.assert_equal(
+            actual_search.cv_results_["mean__test__agg__score"], expected_search.cv_results_["mean__test__agg__score"]
+        )
+
+
+def test_cv_replays_checkpointed_outer_folds(tmp_path):
+    """Restore both fold results, including the fitted search and its group labels."""
+
+    async def evaluate(pool):
+        search = GridSearch(
+            DummyPipeline(), ParameterGrid({"para_1": [0, 2]}), scoring=score_candidate, progress_bar=False
+        )
+        cv = aio_cross_validate(search, DummyDataset(), cv=2, scoring=score_candidate, return_optimizer=True)
+        async with cv.as_generator() as run:
+            async for step in run:
+                assert step.path.levels == ("cross_validate", "fold")
+                pool.submit(step.as_checkpoint(), descendants="inline")
+            return await run.result()
+
+    async def run():
+        events = []
+        async with Pool(Memory(tmp_path), n_jobs=1, on_job_event=events.append) as pool:
+            first = await evaluate(pool)
+            assert sum(event.status == "completed" for event in events) == 2
+            events.clear()
+            second = await evaluate(pool)
+            assert not events
+        assert first["test__data_labels"] == second["test__data_labels"]
+        for original, restored in zip(first["optimizer"], second["optimizer"], strict=True):
+            assert original is not restored
+            assert original.best_params_ == restored.best_params_
+            assert original.gs_results_["data_labels"] == restored.gs_results_["data_labels"]
+
+    asyncio.run(run())
