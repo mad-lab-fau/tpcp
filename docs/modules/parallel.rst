@@ -166,7 +166,8 @@ The checkpoint key is the task's full ``path.segments`` in the logical run
 identified by ``Pool(run_id=...)``. Assign stable keys to repeated tasks. Choose
 a different run ID when inputs, splits, or configuration change what the paths
 mean. A replay returns the saved result and skips the workflow's descendants.
-The owner of an interrupted checkpoint may have to rerun its body.
+The owner of an interrupted checkpoint may have to rerun its body. If a completed
+checkpoint artifact is missing or unreadable, loading raises an error.
 
 Give the pool a filesystem joblib ``Memory`` to store artifacts. Participants
 on one machine can use the same SQLite database and artifact directory.

@@ -17,7 +17,6 @@ class TaskRecord:
     started: float
     finished: float | None
     artifact: str | None
-    damaged_identity: str | None = None
 
 
 class TaskTransaction(Protocol):
@@ -33,21 +32,24 @@ class TaskStorage(Protocol):
     def transaction(self) -> AbstractContextManager[TaskTransaction]: ...
 
 
+_COLUMNS = "task_id, status, attempt, expires, started, finished, artifact"
+
+
 class _Records:
     def __init__(self, connection):
         self.connection = connection
 
     def get(self, task_id):
-        row = self.connection.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        row = self.connection.execute(f"SELECT {_COLUMNS} FROM tasks WHERE task_id=?", (task_id,)).fetchone()
         return TaskRecord(*row) if row else None
 
     def put(self, record):
-        self.connection.execute("INSERT OR REPLACE INTO tasks VALUES (?,?,?,?,?,?,?,?)", astuple(record))
+        self.connection.execute(f"INSERT OR REPLACE INTO tasks ({_COLUMNS}) VALUES (?,?,?,?,?,?,?)", astuple(record))
 
 
 _SCHEMA = """CREATE TABLE IF NOT EXISTS tasks (
 task_id TEXT PRIMARY KEY, status TEXT, attempt TEXT, expires REAL,
-started REAL, finished REAL, artifact TEXT, damaged_identity TEXT)"""
+started REAL, finished REAL, artifact TEXT)"""
 
 
 @contextmanager
@@ -64,8 +66,6 @@ class SQLiteTaskStorage:
         self.path = path
         with closing(sqlite3.connect(path)) as connection, _transaction(connection):
             connection.execute(_SCHEMA)
-            if "damaged_identity" not in {row[1] for row in connection.execute("PRAGMA table_info(tasks)")}:
-                connection.execute("ALTER TABLE tasks ADD COLUMN damaged_identity TEXT")
 
     @contextmanager
     def transaction(self):

@@ -2,15 +2,13 @@
 
 import json
 import os
-import time
 from contextlib import contextmanager
+from copy import copy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from joblib import dump
 from joblib import hash as joblib_hash
 from joblib.externals import cloudpickle
-from joblib.func_inspect import filter_args
 
 
 def _injected_context():
@@ -47,46 +45,35 @@ class CallArtifacts:
     def available(self, reference):
         if self.cached:
             return self.function._is_in_cache_and_valid(self.call_id)
-        return reference and self.backend.contains_item(json.loads(reference))
+        return reference is not None
 
     @contextmanager
     def stage(self, value, duration):
-        # Keep scratch on the artifact filesystem so promotion is an atomic rename.
+        # Stage on the artifact filesystem and promote only after checking the claim.
         with TemporaryDirectory(dir=self.backend.location, prefix=".tpcp-stage-") as directory:
             stage = Path(directory)
-            with (stage / "output.pkl").open("wb") as output:
-                if self.checkpoint:
-                    cloudpickle.dump(value, output)
-                else:
-                    dump(value, output, compress=self.backend.compress)
             if self.cached:
-                inputs = filter_args(self.function.func, self.function.ignore, self.args, self.kwargs)
-                metadata = {
-                    "time": time.time(),
-                    "duration": duration,
-                    "input_args": {k: repr(v) for k, v in inputs.items()},
-                }
-                (stage / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+                function = copy(self.function)
+                function.store_backend = copy(self.backend)
+                function.store_backend.location = directory
+                function.store_backend.dump_item(self.call_id, value, verbose=0)
+                function._persist_input(duration, self.call_id, self.args, self.kwargs)
+                stage = stage.joinpath(*self.call_id)
+            else:
+                with (stage / "output.pkl").open("wb") as output:
+                    cloudpickle.dump(value, output)
             yield stage
 
     def publish(self, reference, stage):
         destination = Path(self.backend.location).joinpath(*json.loads(reference))
         destination.mkdir(parents=True, exist_ok=True)
-        if self.cached:
+        if self.cached and (stage / "metadata.json").exists():
             (stage / "metadata.json").replace(destination / "metadata.json")
         (stage / "output.pkl").replace(destination / "output.pkl")
-
-    def output_identity(self, reference):
-        path = Path(self.backend.location).joinpath(*json.loads(reference), "output.pkl")
-        try:
-            stat = path.stat()
-        except OSError:
-            return None
-        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
     def load(self, reference):
         if self.checkpoint:
             path = Path(self.backend.location).joinpath(*json.loads(reference), "output.pkl")
             with path.open("rb") as source:
                 return cloudpickle.load(source)
-        return self.backend.load_item(tuple(json.loads(reference)), verbose=0)
+        return self.function._load_item(self.call_id)

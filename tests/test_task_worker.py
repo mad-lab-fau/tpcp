@@ -285,52 +285,28 @@ def test_public_dispatch_coordinates_context_calls(tmp_path):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("cached", [False, True])
-def test_corrupt_artifact_recovery(tmp_path, cached):
-    """Recompute damaged checkpoint and joblib cache entries once."""
+@pytest.mark.parametrize("missing", [False, True])
+def test_checkpoint_read_failure_is_reported_without_reexecution(tmp_path, missing):
+    """A completed checkpoint cannot silently rerun after artifact loss."""
+    from pickle import UnpicklingError
+
+    events = []
 
     async def scenario():
-        async with Pool(Memory(tmp_path)):
-            task = CachedTask(sample)(resource="cpu") if cached else Task(sample)(resource="cpu").as_checkpoint()
-            old = await task
+        async with Pool(Memory(tmp_path), on_job_event=events.append):
+            task = Task(sample)(resource="cpu").as_checkpoint()
+            await task
             [output] = tmp_path.rglob("output.pkl")
-            output.write_bytes(b"damaged")
-            new = await task
-            assert new != old
-            assert await task == new
+            if missing:
+                output.unlink()
+            else:
+                output.write_bytes(b"damaged")
+            for _ in range(2):
+                with pytest.raises(FileNotFoundError if missing else UnpicklingError):
+                    await task
 
     asyncio.run(scenario())
-
-
-def test_replacement_during_failed_load_is_preserved(tmp_path, monkeypatch):
-    """An external joblib writer can replace the output while a reader fails."""
-    import json
-    from pathlib import Path
-
-    from tpcp._task_artifacts import CallArtifacts
-
-    original_load = CallArtifacts.load
-    memory = Memory(tmp_path, verbose=0)
-    cached: Any = memory.cache(sample)
-    replacement = []
-
-    def racing_load(self, reference):
-        if not replacement:
-            path = Path(self.backend.location).joinpath(*json.loads(reference), "output.pkl")
-            path.unlink()
-            replacement.append(cached(resource="cpu"))
-            raise FileNotFoundError
-        return original_load(self, reference)
-
-    async def scenario():
-        async with Pool(memory):
-            task = CachedTask(sample)(resource="cpu")
-            old = await task
-            monkeypatch.setattr(CallArtifacts, "load", racing_load)
-            value = await task
-            assert value == replacement[0] != old
-
-    asyncio.run(scenario())
+    assert sum(event.status == "started" for event in events) == 1
 
 
 def test_pool_loop_binding_and_owner_identity(tmp_path):
@@ -430,34 +406,6 @@ def test_cancelled_staging_cannot_publish(tmp_path, monkeypatch):
                 release.set()
             assert await asyncio.to_thread(discarded.wait, 5)
             assert await task == 42
-
-    asyncio.run(scenario())
-
-
-def test_plain_memory_repairs_recorded_damage(tmp_path):
-    """Replay an external repair committed after a failed load."""
-    import json
-    from pathlib import Path
-
-    from tpcp.parallel import ClaimLostError
-
-    memory = Memory(tmp_path)
-
-    async def scenario():
-        async with Pool(memory) as pool:
-            task = CachedTask(sample)(resource="cpu")
-            old = await task
-            prepared = pool._prepare(task, (), ())
-            decision = pool._acquire(prepared)
-            assert decision.record.artifact is not None
-            output = Path(prepared.artifacts.backend.location, *json.loads(decision.record.artifact), "output.pkl")
-            output.write_bytes(b"broken")
-            with pytest.raises(ClaimLostError):
-                await pool._result(decision)
-            output.unlink()
-            cached: Any = memory.cache(sample)
-            repaired = cached(resource="cpu")
-            assert await task == repaired != old
 
     asyncio.run(scenario())
 
@@ -578,8 +526,9 @@ def test_legacy_context_checks_existing_loop_adapter(tmp_path):
     asyncio.run(scenario())
 
 
-def test_upgrade_existing_task_records(tmp_path):
-    """Open a seven-column task database and preserve its existing rows."""
+@pytest.mark.parametrize("legacy_column", [False, True])
+def test_open_existing_task_records(tmp_path, legacy_column):
+    """Preserve existing rows regardless of the retired damage column."""
     import sqlite3
     from contextlib import closing
 
@@ -591,9 +540,10 @@ def test_upgrade_existing_task_records(tmp_path):
             "CREATE TABLE tasks (task_id TEXT PRIMARY KEY, status, attempt, expires, started, finished, artifact)"
         )
         connection.execute("INSERT INTO tasks VALUES ('key','completed','owner',0,0,0,'artifact')")
+        if legacy_column:
+            connection.execute("ALTER TABLE tasks ADD COLUMN damaged_identity TEXT")
     with SQLiteTaskStorage(path).transaction() as records:
         record = records.get("key")
         assert record is not None
         assert record.artifact == "artifact"
-        assert record.damaged_identity is None
         records.put(record)

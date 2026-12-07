@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
@@ -137,29 +136,14 @@ class _Coordinator:
             artifact = prepared.artifacts.reference(attempt) if prepared.task.cached else None
             if previous and previous.status == "completed":
                 artifact = previous.artifact
-            # A plain Memory writer may have repaired the same call since its last failed load.
-            damaged = previous.damaged_identity if previous else None
-            if damaged and prepared.task.cached:
-                identity = prepared.artifacts.output_identity(artifact)
-                if damaged != json.dumps(identity):
-                    damaged = None
-            if not damaged and prepared.artifacts.available(artifact):
+            if prepared.artifacts.available(artifact):
                 if not previous or previous.status != "completed":
                     previous = TaskRecord(prepared.task_id, "completed", attempt, now, now, now, artifact)
                     records.put(previous)
                 return _Decision(prepared, previous, False)
             if not claim:
                 return None
-            record = TaskRecord(
-                prepared.task_id,
-                "running",
-                attempt,
-                now + self.lease_seconds,
-                now,
-                None,
-                previous.artifact if previous and damaged else None,
-                damaged,
-            )
+            record = TaskRecord(prepared.task_id, "running", attempt, now + self.lease_seconds, now, None, None)
             records.put(record)
             return _Decision(prepared, record, True)
 
@@ -182,7 +166,6 @@ class _Coordinator:
                     expires=now + self.lease_seconds,
                     finished=None if status == "running" else now,
                     artifact=reference,
-                    damaged_identity=None if status == "completed" else record.damaged_identity,
                 )
             )
 
@@ -243,21 +226,11 @@ class _Coordinator:
                 self._check_parents(records, decision.prepared)
                 record = records.get(decision.prepared.task_id)
                 if record and record.status == "completed" and decision.prepared.artifacts.available(record.artifact):
-                    identity = decision.prepared.artifacts.output_identity(record.artifact)
                     break
                 if not record or record.status != "running" or record.expires <= time.time():
                     raise ClaimLostError("Result unavailable. Acquire the prepared task again.")
             await asyncio.sleep(min(0.05, self.lease_seconds / 3))
-        try:
-            value = await asyncio.to_thread(decision.prepared.artifacts.load, record.artifact)
-        except Exception as error:
-            with self.storage.transaction() as records:
-                if (
-                    records.get(record.task_id) == record
-                    and decision.prepared.artifacts.output_identity(record.artifact) == identity
-                ):
-                    records.put(replace(record, status="failed", damaged_identity=json.dumps(identity)))
-            raise ClaimLostError("Artifact load failed. Acquire the prepared task again.") from error
+        value = await asyncio.to_thread(decision.prepared.artifacts.load, record.artifact)
         self._check_active_parents()
         return value
 
