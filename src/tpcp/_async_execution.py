@@ -63,6 +63,9 @@ class BoundTask(Job[_Result_co]):
     func: Callable[..., _Result_co | Awaitable[_Result_co]]
     kind: Literal["worker", "workflow"] = "worker"
     cached: bool = False
+    name: str | None = None
+    key: Any = None
+    checkpoint: bool = False
     # Awaitables represent executions, not values. Override the inherited Job
     # equality/hash as well: gather deduplicates awaitables by identity.
     __hash__ = object.__hash__
@@ -75,12 +78,24 @@ class BoundTask(Job[_Result_co]):
         """Inspect scheduling without running the action."""
         return TaskConfig(self.kind, self.resource if self.kind == "worker" else None)
 
+    def as_checkpoint(self):
+        """Return a lazy checkpoint at this call's logical path."""
+        if isinstance(self, _LocalWorkflow) or self.cached:
+            raise TypeError("This task cannot be checkpointed.")
+        return replace(self, checkpoint=True)
+
+    def as_generator(self, *, flat=True):
+        """Open a stream of ready children from this execution."""
+        from tpcp._task_pool import TaskRun
+
+        return TaskRun(self, flat)
+
     def __await__(self) -> Generator[Any, None, _Result_co]:
         from tpcp._task_worker import active_worker
 
         worker = active_worker.get()
-        if self.cached and worker is None:
-            raise RuntimeError("CachedTask requires an active Worker.")
+        if (self.cached or self.checkpoint) and worker is None:
+            raise RuntimeError("CachedTask or checkpoint requires an active Worker or Pool.")
         return (worker.execute(self) if worker else self._execute()).__await__()
 
     async def _execute(self) -> _Result_co:
@@ -106,12 +121,24 @@ class Task(BoundTask[T]):
 
     @overload
     def __new__(
-        cls, func: Callable[P, Awaitable[R]], *, resource: Resource = ..., kind: Literal["workflow"] = ...
+        cls,
+        func: Callable[P, Awaitable[R]],
+        *,
+        name: str | None = ...,
+        key: Any = ...,
+        resource: Resource = ...,
+        kind: Literal["workflow"] = ...,
     ) -> _TaskFactory[P, R]: ...
 
     @overload
     def __new__(
-        cls, func: Callable[P, R], *, resource: Resource = ..., metadata: dict | None = ...
+        cls,
+        func: Callable[P, R],
+        *,
+        name: str | None = ...,
+        key: Any = ...,
+        resource: Resource = ...,
+        metadata: dict | None = ...,
     ) -> _TaskFactory[P, R]: ...
 
     @overload
@@ -140,7 +167,12 @@ class Task(BoundTask[T]):
         pass_context=False,
         kind=None,
         cached=False,
+        name=None,
+        key=None,
+        checkpoint=False,
     ):
+        if resource not in ("cpu", "gpu"):
+            raise ValueError("Task resource must be cpu or gpu.")
         kind = kind or ("workflow" if inspect.iscoroutinefunction(func) else "worker")
         super().__init__(
             func,
@@ -151,6 +183,9 @@ class Task(BoundTask[T]):
             pass_context,
             kind,
             cached,
+            name,
+            key,
+            checkpoint,
         )
 
 
@@ -665,6 +700,8 @@ def _device_configuration(n_jobs, n_gpu_jobs, gpu_ids):
 
 @asynccontextmanager
 async def _execution_context(*, n_jobs, n_gpu_jobs, coordinated, gpu_ids=None, on_job_event=None, **parallel_kwargs):
+    if _current_worker_context.get() is not None:
+        raise RuntimeError("Worker processes cannot open a nested execution pool.")
     devices = _device_configuration(n_jobs, n_gpu_jobs, gpu_ids)
     loop = asyncio.get_running_loop()
     with _execution_ownership_lock:
@@ -713,12 +750,15 @@ async def _execution_context(*, n_jobs, n_gpu_jobs, coordinated, gpu_ids=None, o
 
 async def _run_local_call(func, /, *args, **kwargs):
     """Admit a live, non-replayable CPU operation and wait for it before releasing capacity."""
+    from tpcp._task_pool import _Inline
     from tpcp._task_worker import active_worker
 
+    worker = active_worker.get()
+    if isinstance(worker, _Inline):
+        return func(*args, **kwargs)
     execution = _current_execution.get()
     if execution is None:
         raise RuntimeError("Async actions require an active execution_context.")
-    worker = active_worker.get()
     async with AsyncExitStack() as capacity:
         if worker is not None:
             await capacity.enter_async_context(execution.claim_slots.reserve(float("inf")))
@@ -747,6 +787,9 @@ async def run_in_worker(func: Callable[..., T] | Job[T], /, *args: Any, **kwargs
     """
     if isinstance(func, BoundTask):
         return await func
+    if _current_worker_context.get() is not None:
+        job = func if isinstance(func, Job) else Job(func, args=args, kwargs=kwargs)
+        return await BoundTask(job.func, job.args, job.kwargs, job.metadata, job.resource, job.pass_context)
     execution = _current_execution.get()
     if execution is None:
         raise RuntimeError("Async actions require an active execution_context.")

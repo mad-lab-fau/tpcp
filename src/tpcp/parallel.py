@@ -419,10 +419,12 @@ __all__ = [
     "Job",
     "JobEvent",
     "Parallel",
+    "Pool",
     "PreparedTask",
     "SQLiteTaskStorage",
     "Task",
     "TaskConfig",
+    "TaskPath",
     "TaskRecord",
     "TaskStorage",
     "TaskTransaction",
@@ -457,6 +459,7 @@ from tpcp._async_execution import (  # noqa: E402
     job_metadata,
     run_in_worker,
 )
+from tpcp._task_pool import Pool, TaskPath  # noqa: E402
 from tpcp._task_storage import (  # noqa: E402
     InMemoryTaskStorage,
     SQLiteTaskStorage,

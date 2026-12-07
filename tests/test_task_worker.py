@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from joblib import Memory
 
-from tpcp.parallel import CachedTask, InMemoryTaskStorage, Task, Worker
+from tpcp.parallel import CachedTask, InMemoryTaskStorage, Pool, Task, Worker
 
 
 def sample(*, resource):
@@ -16,22 +16,17 @@ def sample(*, resource):
 
 
 def test_scoped_and_cached_calls(tmp_path):
-    """Replay ordinary calls per scope and cached calls across scopes."""
+    """Run ordinary calls twice and share cached calls with joblib."""
     memory = Memory(tmp_path, verbose=0)
 
     async def scenario():
-        async with Worker(memory, InMemoryTaskStorage()) as worker:
+        async with Pool(memory, InMemoryTaskStorage()) as pool:
             call = Task(sample)(resource="argument")
-            cached = CachedTask(sample)(resource="argument")
-            with worker.scope("one"):
-                a, b = await asyncio.gather(call, call)
-                assert a == b == await call
-                assert a[0] == "argument"
-                shared = await cached
-            with worker.scope("two"):
-                assert await call != a
-                plain: Any = memory.cache(sample)
-                assert await cached == shared == plain(resource="argument")
+            a, b = await asyncio.gather(pool.submit(call), pool.submit(call))
+            assert a != b
+            assert a[0] == b[0] == "argument"
+            shared = await CachedTask(sample)(resource="argument")
+            assert shared == memory.cache(sample)(resource="argument")
 
     asyncio.run(scenario())
 
@@ -109,13 +104,12 @@ import sys
 from pathlib import Path
 from joblib import Memory
 from test_task_worker import sample
-from tpcp.parallel import Worker, SQLiteTaskStorage, Task
+from tpcp.parallel import Pool, SQLiteTaskStorage, Task
 
 async def main():
     root = Path(sys.argv[1])
-    async with Worker(Memory(root / "cache"), SQLiteTaskStorage(root / "records")) as worker:
-        with worker.scope("trial"):
-            print((await Task(sample)(resource="cpu"))[1])
+    async with Pool(Memory(root / "cache"), SQLiteTaskStorage(root / "records"), run_id="trial"):
+        print((await Task(sample)(resource="cpu").as_checkpoint())[1])
 
 asyncio.run(main())
 """
@@ -140,8 +134,8 @@ def test_failed_call_can_retry(tmp_path):
     import pytest
 
     async def scenario():
-        async with Worker(Memory(tmp_path / "cache")):
-            task = Task(fail_first)(tmp_path / "marker")
+        async with Pool(Memory(tmp_path / "cache")):
+            task = Task(fail_first)(tmp_path / "marker").as_checkpoint()
             with pytest.raises(ValueError, match="first attempt"):
                 await task
             assert await task == 42
@@ -170,13 +164,13 @@ def test_remote_wait_leaves_capacity_and_cancelled_caller_keeps_shared_work(tmp_
     async def scenario():
         memory = Memory(tmp_path / "cache", verbose=0)
         storage = InMemoryTaskStorage()
-        async with Worker(memory, storage, n_jobs=2) as first, Worker(memory, storage, n_jobs=2) as second:
-            bound = Task(blocked_sample)(tmp_path)
-            waiter = asyncio.create_task(first.execute(bound))
+        async with Pool(memory, storage, n_jobs=2) as first, Pool(memory, storage, n_jobs=2) as second:
+            bound = CachedTask(blocked_sample)(tmp_path)
+            waiter = first.submit(bound)
             async with asyncio.timeout(10):
                 while not (tmp_path / "calls").exists():
                     await asyncio.sleep(0.01)
-            peer = asyncio.create_task(second.execute(bound))
+            peer = second.submit(bound)
             waiter.cancel()
             await asyncio.gather(waiter, return_exceptions=True)
             try:
@@ -205,12 +199,12 @@ def test_joblib_code_invalidation(tmp_path):
 
     async def scenario():
         memory = Memory(tmp_path / "cache", verbose=0)
-        async with Worker(memory) as worker:
-            assert await worker.execute(CachedTask(implementation(1))(2)) == 3
+        async with Pool(memory) as worker:
+            assert await worker.submit(CachedTask(implementation(1))(2)) == 3
             updated = implementation(10)
-            assert await worker.execute(CachedTask(updated)(2)) == 12
+            assert await worker.submit(CachedTask(updated)(2)) == 12
             assert memory.cache(updated)(2) == 12
-            assert await worker.execute(CachedTask(updated)(3)) == 13
+            assert await worker.submit(CachedTask(updated)(3)) == 13
 
     asyncio.run(scenario())
 
@@ -340,8 +334,8 @@ def test_public_dispatch_coordinates_context_calls(tmp_path):
             for submit in (adapter.run, run_in_worker):
                 with pytest.raises(RuntimeError, match="active Worker"):
                     await submit(cached)
-            async with Worker(Memory(tmp_path)):
-                call = Task(context_sample, ("arg",), pass_context=True)
+            async with Pool(Memory(tmp_path)):
+                call = Task(context_sample, ("arg",), pass_context=True).as_checkpoint()
                 value = await run_in_worker(call)
                 assert value[:2] == ("cpu", "arg")
                 assert await adapter.run(call) == await call == value
@@ -418,7 +412,7 @@ def test_replacement_during_failed_load_is_preserved(tmp_path, monkeypatch):
         return original_load(self, reference)
 
     async def scenario():
-        async with Worker(memory):
+        async with Pool(memory):
             task = CachedTask(sample)(resource="cpu")
             old = await task
             monkeypatch.setattr(CallArtifacts, "load", racing_load)
@@ -613,8 +607,8 @@ def test_publication_uses_coordinator_storage_thread(tmp_path):
             return super().transaction()
 
     async def scenario():
-        async with Worker(Memory(tmp_path), Storage()):
-            await Task(sample)(resource="cpu")
+        async with Pool(Memory(tmp_path), Storage()):
+            await Task(sample)(resource="cpu").as_checkpoint()
 
     asyncio.run(scenario())
 

@@ -9,7 +9,7 @@ import uuid
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from typing import Generic, TypeVar, cast
+from typing import TYPE_CHECKING, Generic, TypeVar, cast
 
 from joblib import Memory
 from joblib import hash as joblib_hash
@@ -18,8 +18,11 @@ from tpcp._async_execution import BoundTask, _execution_context, _LocalWorkflow
 from tpcp._task_artifacts import CallArtifacts
 from tpcp._task_storage import InMemoryTaskStorage, TaskRecord, TaskStorage
 
+if TYPE_CHECKING:
+    from tpcp._task_pool import _Inline
+
 T = TypeVar("T")
-active_worker: ContextVar[Worker | None] = ContextVar("active_worker", default=None)
+active_worker: ContextVar[_Coordinator | _Inline | None] = ContextVar("active_worker", default=None)
 
 
 class ClaimLostError(RuntimeError):
@@ -49,12 +52,12 @@ def _scope_value():
     """Identity for a manually completed scope."""
 
 
-class Worker:
+class _Coordinator:
     """Run tasks with local capacity and share their results through storage and Memory."""
 
     def __init__(
         self,
-        memory: Memory,
+        memory: Memory | None,
         storage: TaskStorage | None = None,
         *,
         n_jobs=1,
@@ -62,7 +65,7 @@ class Worker:
         lease_seconds: float = 60,
         **pool_options,
     ):
-        if memory.store_backend is None or lease_seconds <= 0:
+        if (memory is not None and memory.store_backend is None) or lease_seconds <= 0:
             raise ValueError("Worker requires filesystem Memory and a positive lease_seconds.")
         self.memory = memory
         self.storage = InMemoryTaskStorage() if storage is None else storage
@@ -96,24 +99,6 @@ class Worker:
             active_worker.reset(self._token)
             await self._pool.__aexit__(*exc)
 
-    def scope(self, key):
-        """Append a stable identity to ordinary tasks prepared inside this block."""
-        return self._enter_scope(("scope", key))
-
-    @contextmanager
-    def _enter_scope(self, key):
-        token = self._scope.set((*self._scope.get(), joblib_hash(key)))
-        try:
-            yield
-        finally:
-            self._scope.reset(token)
-
-    def prepare(self, task: BoundTask[T]) -> PreparedTask[T]:
-        """Prepare a replayable task. Await local workflows directly or use execute()."""
-        if isinstance(task, _LocalWorkflow):
-            raise TypeError("Local workflows require await or Worker.execute().")
-        return self._prepare(self._resolve(task), self._scope.get(), self._parents.get())
-
     @staticmethod
     def _resolve(task):
         args = task.args() if callable(task.args) else task.args
@@ -123,7 +108,7 @@ class Worker:
         return PreparedTask(
             task,
             CallArtifacts(self.memory, task, scope),
-            () if task.cached else parents,
+            parents,
             scope,
         )
 
@@ -261,7 +246,7 @@ class Worker:
         async with self._maintain(claim, renew):
             worker_token = active_worker.set(self)
             scope_token = self._scope.set(claim.prepared.scope)
-            parent_token = self._parents.set(claim.prepared.parents)
+            parent_token = self._parents.set((*claim.prepared.parents, claim.record))
             try:
                 value = await claim.prepared.task._execute()
             finally:
@@ -269,7 +254,7 @@ class Worker:
                 self._scope.reset(scope_token)
                 active_worker.reset(worker_token)
             await self._publish(claim, value)
-            if claim.prepared.task.cached and self.memory.mmap_mode:
+            if claim.prepared.task.cached and self.memory is not None and self.memory.mmap_mode:
                 return await self.result(claim)
             return value
 
@@ -286,7 +271,7 @@ class Worker:
                     raise ClaimLostError("Result unavailable. Acquire the prepared task again.")
             await asyncio.sleep(min(0.05, self.lease_seconds / 3))
         try:
-            return await asyncio.to_thread(decision.prepared.artifacts.load, record.artifact)
+            value = await asyncio.to_thread(decision.prepared.artifacts.load, record.artifact)
         except Exception as error:
             with self.storage.transaction() as records:
                 if (
@@ -295,6 +280,8 @@ class Worker:
                 ):
                     records.put(replace(record, status="failed", damaged_identity=json.dumps(identity)))
             raise ClaimLostError("Artifact load failed. Acquire the prepared task again.") from error
+        self._check_active_parents()
+        return value
 
     async def _execute(self, prepared):
         while True:
@@ -313,6 +300,7 @@ class Worker:
             try:
                 return await self.result(decision)
             except ClaimLostError:
+                self._check_active_parents()
                 continue
 
     async def execute(self, task: BoundTask[T]) -> T:
@@ -342,6 +330,28 @@ class Worker:
             future.add_done_callback(finished)
         pending = self._pending[key]
         return await (asyncio.shield(pending) if shield else pending)
+
+
+class Worker(_Coordinator):
+    """Legacy coordinator supporting implicit persistence and manual claims."""
+
+    def scope(self, key):
+        """Append a stable identity to ordinary tasks prepared inside this block."""
+        return self._enter_scope(("scope", key))
+
+    @contextmanager
+    def _enter_scope(self, key):
+        token = self._scope.set((*self._scope.get(), joblib_hash(key)))
+        try:
+            yield
+        finally:
+            self._scope.reset(token)
+
+    def prepare(self, task: BoundTask[T]) -> PreparedTask[T]:
+        """Prepare a replayable task. Await local workflows directly or use execute()."""
+        if isinstance(task, _LocalWorkflow):
+            raise TypeError("Local workflows require await or Worker.execute().")
+        return self._prepare(self._resolve(task), self._scope.get(), self._parents.get())
 
     @asynccontextmanager
     async def subtask(self, name, *, key):

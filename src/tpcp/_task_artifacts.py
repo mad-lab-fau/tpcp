@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 
 from joblib import dump
 from joblib import hash as joblib_hash
+from joblib.externals import cloudpickle
 from joblib.func_inspect import filter_args
 
 
@@ -21,8 +22,12 @@ class CallArtifacts:
         self.function = memory.cache(task.func)
         self.backend = self.function.store_backend
         self.cached = task.cached
+        self.checkpoint = task.checkpoint
         if task.cached and task.pass_context:
             raise ValueError("CachedTask cannot use pass_context.")
+        if task.checkpoint:
+            self.task_id = json.dumps([os.path.realpath(self.backend.location), "checkpoint-v2", joblib_hash(scope)])
+            return
         args = (_injected_context, *task.args) if task.pass_context else task.args
         if hasattr(self.function, "_get_args_id"):
             self.call_id = (self.function.func_id, self.function._get_args_id(*args, **task.kwargs))
@@ -36,7 +41,8 @@ class CallArtifacts:
     def reference(self, attempt):
         if self.cached:
             return json.dumps(self.call_id)
-        return json.dumps(["__tpcp_tasks__", joblib_hash(self.task_id), attempt])
+        directory = "__tpcp_checkpoints_v2__" if self.checkpoint else "__tpcp_tasks__"
+        return json.dumps([directory, joblib_hash(self.task_id), attempt])
 
     def available(self, reference):
         if self.cached:
@@ -49,7 +55,10 @@ class CallArtifacts:
         with TemporaryDirectory(dir=self.backend.location, prefix=".tpcp-stage-") as directory:
             stage = Path(directory)
             with (stage / "output.pkl").open("wb") as output:
-                dump(value, output, compress=self.backend.compress)
+                if self.checkpoint:
+                    cloudpickle.dump(value, output)
+                else:
+                    dump(value, output, compress=self.backend.compress)
             if self.cached:
                 inputs = filter_args(self.function.func, self.function.ignore, self.args, self.kwargs)
                 metadata = {
@@ -76,4 +85,8 @@ class CallArtifacts:
         return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
     def load(self, reference):
+        if self.checkpoint:
+            path = Path(self.backend.location).joinpath(*json.loads(reference), "output.pkl")
+            with path.open("rb") as source:
+                return cloudpickle.load(source)
         return self.backend.load_item(tuple(json.loads(reference)), verbose=0)
