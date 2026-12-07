@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Added task-based mapping to typed iterators under `tpcp.aio.misc`.
+
 - Async validation, optimization, and task execution are available under `tpcp.aio`.
   Validation, scoring, grid searches, pipeline fitting and optional Optuna studies return lazy tasks.
   Custom async algorithms and pipelines can compose these actions.
