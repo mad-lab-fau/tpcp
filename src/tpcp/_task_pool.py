@@ -293,8 +293,6 @@ def _register_checkpoint(path):
     assert seen is not None
     for index, ancestor in enumerate(_ancestry.get(), 1):
         key = joblib_hash(path[:index])
-        if key is None:
-            raise ValueError("Checkpoint path cannot be hashed.")
         if seen.setdefault(key, ancestor) is not ancestor:
             raise ValueError(f"Duplicate checkpoint path {path[:index]!r}")
 

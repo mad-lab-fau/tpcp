@@ -11,10 +11,6 @@ from joblib import hash as joblib_hash
 from joblib.externals import cloudpickle
 
 
-def _injected_context():
-    """Stable placeholder for the context supplied at dispatch."""
-
-
 class CallArtifacts:
     def __init__(self, memory, task, scope):
         self.function = memory.cache(task.func)
@@ -26,11 +22,10 @@ class CallArtifacts:
         if task.checkpoint:
             self.task_id = json.dumps([os.path.realpath(self.backend.location), "checkpoint-v2", joblib_hash(scope)])
             return
-        args = (_injected_context, *task.args) if task.pass_context else task.args
         if hasattr(self.function, "_get_args_id"):
-            self.call_id = (self.function.func_id, self.function._get_args_id(*args, **task.kwargs))
+            self.call_id = (self.function.func_id, self.function._get_args_id(*task.args, **task.kwargs))
         else:  # joblib 1.3
-            self.call_id = self.function._get_output_identifiers(*args, **task.kwargs)
+            self.call_id = self.function._get_output_identifiers(*task.args, **task.kwargs)
         identity = ("cached",)
         self.task_id = json.dumps([os.path.realpath(self.backend.location), identity, self.call_id])
         self.args = task.args

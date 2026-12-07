@@ -221,15 +221,22 @@ class _Coordinator:
 
     async def _result(self, decision: _Decision[T]) -> T:
         """Load the completed artifact, waiting for its owner if necessary."""
-        while True:
-            with self.storage.transaction() as records:
-                self._check_parents(records, decision.prepared)
-                record = records.get(decision.prepared.task_id)
-                if record and record.status == "completed" and decision.prepared.artifacts.available(record.artifact):
-                    break
-                if not record or record.status != "running" or record.expires <= time.time():
-                    raise ClaimLostError("Result unavailable. Acquire the prepared task again.")
-            await asyncio.sleep(min(0.05, self.lease_seconds / 3))
+        record = decision.record
+        # A completed decision already validated the artifact under the claim transaction.
+        if record.status != "completed":
+            while True:
+                with self.storage.transaction() as records:
+                    self._check_parents(records, decision.prepared)
+                    record = records.get(decision.prepared.task_id)
+                    if (
+                        record
+                        and record.status == "completed"
+                        and decision.prepared.artifacts.available(record.artifact)
+                    ):
+                        break
+                    if not record or record.status != "running" or record.expires <= time.time():
+                        raise ClaimLostError("Result unavailable. Acquire the prepared task again.")
+                await asyncio.sleep(min(0.05, self.lease_seconds / 3))
         value = await asyncio.to_thread(decision.prepared.artifacts.load, record.artifact)
         self._check_active_parents()
         return value
