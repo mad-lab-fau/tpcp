@@ -13,8 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Custom async algorithms and pipelines can compose these actions.
 
 - Experimental asynchronous tasks support delayed-style binding with `Task(fn)(*args, **kwargs)`.
-  `Worker` coordinates scoped results through shared memory or SQLite records. `CachedTask` shares
-  entries with the supplied joblib Memory store across experiment scopes.
+  `Pool` schedules tasks, and workflow generators expose named steps for caller-controlled placement.
+  Explicit checkpoints persist by task path within a run. `CachedTask` shares ordinary joblib Memory entries across runs.
 
 - Added optional `train_selector` and `test_selector` callbacks to `DatasetSplitter` to select subsets after
   groupwise fold assignment. Each callback receives only its assigned side, and selecting labels outside that

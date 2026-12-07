@@ -9,7 +9,7 @@ import random
 from pathlib import Path
 
 from joblib import Memory
-from tpcp.aio.parallel import CachedTask, SQLiteTaskStorage, Task, Worker
+from tpcp.aio.parallel import CachedTask, Pool, SQLiteTaskStorage, Task
 
 
 def square(value):
@@ -22,13 +22,13 @@ def draw(scale):
 
 async def trial(directory, trial_id):
     directory.mkdir(exist_ok=True)
-    async with Worker(
+    async with Pool(
         Memory(directory / "cache", verbose=0),
         SQLiteTaskStorage(directory / "tasks.sqlite"),
-    ) as worker:
-        with worker.scope(trial_id):
-            scale = await CachedTask(square)(3)
-            return await Task(draw)(scale)
+        run_id=trial_id,
+    ):
+        scale = await CachedTask(square)(3)
+        return await Task(draw, name="draw")(scale).as_checkpoint()
 
 
 if __name__ == "__main__":

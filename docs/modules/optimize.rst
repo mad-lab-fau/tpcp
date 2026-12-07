@@ -37,9 +37,8 @@ execution context or a worker to populate the search results.
     tpcp.aio.optimize.GridSearch
     tpcp.aio.optimize.GridSearchCV
 
-Optimize fits a synchronous pipeline in one CPU or GPU slot. A Worker stores
-the fitted pipeline, transformed dataset and any optimization information in
-the fit result. Each await applies that state to the optimizer you called.
+Optimize fits a synchronous pipeline in one CPU or GPU slot. The fit result
+contains the fitted pipeline, transformed dataset and any optimization information. Each await applies that state to the optimizer you called.
 The async optimizer also binds run and safe_run to predict with its fitted
 pipeline. Await either method to obtain the pipeline with its prediction results.
 GridSearchCV fits each fold and hyperparameter combination once when candidates
