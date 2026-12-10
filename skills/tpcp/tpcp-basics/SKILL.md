@@ -36,7 +36,7 @@ Also load `../tpcp-datasets/SKILL.md` for custom datasets and `../tpcp-optimizat
 
 ## Cloning vs. Resetting
 
-- Use `reset()` before each per-datapoint inference/action call on a nested algorithm (e.g., inside `Pipeline.run()`).
+- Use `reset()` before each per-datapoint inference/action call on a nested algorithm (e.g., inside `Pipeline.run()`). Using `reset()` instead of `clone()` here enables massive performance improvements when you are confident your code does not unintentionally modify parameters and disable `runtime_safety_checks`.
   - `reset()` always returns a **new copy** with all `*_` results and stray non-parameter attrs dropped (it does not mutate `self` in place).
   - When `runtime_safety_checks=True` (default), `reset()` deep-clones for full isolation.
   - When `runtime_safety_checks=False` (via `set_config` / `config_context`), `reset()` returns a shallow copy (recreating nested tpcp objects without deep-copying non-tpcp leaves such as trained models or arrays).

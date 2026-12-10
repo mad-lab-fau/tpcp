@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 
 from joblib import Memory
 
-from tpcp._base import _IMMUTABLE_ATOMIC_TYPES, BaseTpcpObject, clone, reset
+from tpcp._base import BaseTpcpObject, clone, reset
 from tpcp._config import _runtime_safety_checks
 from tpcp._hash import custom_hash
 from tpcp._utils._general import _get_nested_paras
@@ -99,12 +99,11 @@ def _score(
 
     """
     if parameters is not None:
-        if _runtime_safety_checks.get():
+        if _runtime_safety_checks.get() or _has_non_tpcp_nested_targets(pipeline, parameters):
             # Clone parameters in case any are estimators (like pipeline steps) or mutable objects.
             parameters = _clone_parameter_dict(parameters)
         else:
             parameters = _reset_parameter_dict(parameters)
-            _isolate_non_tpcp_nested_targets(pipeline, parameters)
 
         pipeline = pipeline.set_params(**parameters)
 
@@ -327,199 +326,50 @@ def _reset_parameter_dict(param_dict: dict | None) -> dict:
 _MISSING = object()
 
 
-def _isolate_composite_child(
-    obj: BaseTpcpObject,
-    seg: str,
-    item_name: str,
-    cur_prefix: str,
-    item_prefix: str,
-    parameters: dict[str, Any],
-    cloned_targets: set[tuple[int, str] | tuple[int, str, str]],
-    cloned_param_keys: set[str],
-    *,
-    clone_existing_children: bool,
+def _resolve_composite_child(
+    obj: BaseTpcpObject, seg: str, item_name: str, cur_prefix: str, item_prefix: str, parameters: dict[str, Any]
 ) -> Any:
-    """Resolve and isolate one step through a ``_composite_params`` field; returns next TPCP object or ``_MISSING``."""
     if item_prefix in parameters:
-        if item_prefix not in cloned_param_keys and not isinstance(parameters[item_prefix], BaseTpcpObject):
-            parameters[item_prefix] = clone(parameters[item_prefix], safe=False)
-            cloned_param_keys.add(item_prefix)
         return parameters[item_prefix]
-
-    from_params = cur_prefix in parameters
-    comp_seq = parameters[cur_prefix] if from_params else getattr(obj, seg, _MISSING)
+    comp_seq = parameters[cur_prefix] if cur_prefix in parameters else getattr(obj, seg, _MISSING)
     if comp_seq is _MISSING or comp_seq is None:
         return _MISSING
-    found_pos, found = next(
-        (
-            (pos, entry[1])
-            for pos, entry in enumerate(comp_seq)
-            if isinstance(entry, tuple) and len(entry) == 2 and entry[0] == item_name
-        ),
-        (-1, _MISSING),
+    return next(
+        (e[1] for e in comp_seq if isinstance(e, tuple) and len(e) == 2 and e[0] == item_name),
+        _MISSING,
     )
-    if found is _MISSING:
-        return _MISSING
-    if isinstance(found, BaseTpcpObject):
-        return found
-    if not (from_params or clone_existing_children):
-        return _MISSING
-    target_id = (id(parameters) if from_params else id(obj), cur_prefix if from_params else seg, item_name)
-    if target_id not in cloned_targets:
-        new_seq = list(comp_seq)
-        new_seq[found_pos] = (item_name, clone(found, safe=False))
-        if from_params:
-            parameters[cur_prefix] = new_seq
+
+
+def _key_targets_non_tpcp(pipeline: BaseTpcpObject, full_key: str, parameters: dict[str, Any]) -> bool:
+    parts = full_key.split("__")
+    obj: Any = pipeline
+    prefix = ""
+    idx = 0
+    while idx < len(parts) - 1:
+        seg = parts[idx]
+        cur_prefix = f"{prefix}__{seg}" if prefix else seg
+        if seg in getattr(obj, "_composite_params", ()):
+            if idx + 1 >= len(parts) - 1:
+                return False
+            item_name = parts[idx + 1]
+            item_prefix = f"{cur_prefix}__{item_name}"
+            child = _resolve_composite_child(obj, seg, item_name, cur_prefix, item_prefix, parameters)
+            prefix = item_prefix
+            idx += 2
         else:
-            setattr(obj, seg, new_seq)
-        cloned_targets.add(target_id)
-    return _MISSING
-
-
-_SKLEARN_NAMED_COLLECTION_ATTRS = frozenset({"steps", "estimators", "transformers"})
-
-
-def _clone_targeted_named_steps(
-    val: list[Any] | tuple[Any, ...],
-    targeted_names: set[str],
-    owner_prefix: str,
-    parameters: dict[str, Any],
-) -> list[Any] | tuple[Any, ...] | None:
-    new_items: list[Any] | None = None
-    for idx, entry in enumerate(val):
-        if (
-            isinstance(entry, tuple)
-            and len(entry) >= 2
-            and isinstance(entry[0], str)
-            and entry[0] in targeted_names
-            and f"{owner_prefix}{entry[0]}" not in parameters
-        ):
-            if new_items is None:
-                new_items = list(val)
-            new_items[idx] = (entry[0], clone(entry[1], safe=False), *entry[2:])
-    if new_items is None:
-        return None
-    return tuple(new_items) if type(val) is tuple else new_items
-
-
-def _isolate_non_tpcp_subtree_params(
-    boundary_prefix: str, parameters: dict[str, Any], cloned_param_keys: set[str]
-) -> None:
-    """Clone only grid-supplied values under a non-tpcp boundary that deeper keys will actually mutate."""
-    sub_prefix = f"{boundary_prefix}__"
-    sub_keys = [k for k in parameters if k.startswith(sub_prefix)]
-    nested_sub_keys = [k for k in sub_keys if "__" in k[len(sub_prefix) :]]
-    if not nested_sub_keys:
-        return
-    for key in sub_keys:
-        if key in cloned_param_keys or type(parameters[key]) in _IMMUTABLE_ATOMIC_TYPES:
-            continue
-        val = parameters[key]
-        if any(other.startswith(f"{key}__") for other in nested_sub_keys):
-            parameters[key] = clone(val, safe=False)
-            cloned_param_keys.add(key)
-        elif isinstance(val, (list, tuple)):
-            owner_part, _, leaf_name = key.rpartition("__")
-            if leaf_name not in _SKLEARN_NAMED_COLLECTION_ATTRS:
-                continue
-            owner_prefix = f"{owner_part}__" if owner_part else ""
-            targeted_names = {
-                other[len(owner_prefix) :].split("__", 1)[0]
-                for other in nested_sub_keys
-                if other.startswith(owner_prefix) and "__" in other[len(owner_prefix) :]
-            }
-            if targeted_names:
-                new_seq = _clone_targeted_named_steps(val, targeted_names, owner_prefix, parameters)
-                if new_seq is not None:
-                    parameters[key] = new_seq
-                    cloned_param_keys.add(key)
-
-
-def _isolate_regular_child(
-    obj: BaseTpcpObject,
-    seg: str,
-    cur_prefix: str,
-    parameters: dict[str, Any],
-    cloned_targets: set[tuple[int, str] | tuple[int, str, str]],
-    cloned_param_keys: set[str],
-    *,
-    clone_existing_children: bool,
-) -> Any:
-    """Resolve and isolate one step through a regular attribute; returns next TPCP object or ``_MISSING``."""
-    if cur_prefix in parameters:
-        if cur_prefix not in cloned_param_keys and not isinstance(parameters[cur_prefix], BaseTpcpObject):
-            parameters[cur_prefix] = clone(parameters[cur_prefix], safe=False)
-            cloned_param_keys.add(cur_prefix)
-        child = parameters[cur_prefix]
-        if isinstance(child, BaseTpcpObject):
-            return child
-        _isolate_non_tpcp_subtree_params(cur_prefix, parameters, cloned_param_keys)
-        return _MISSING
-
-    child = getattr(obj, seg, _MISSING)
-    if child is _MISSING:
-        return _MISSING
-    if isinstance(child, BaseTpcpObject):
-        return child
-    if clone_existing_children:
-        target_id = (id(obj), seg)
-        if target_id not in cloned_targets:
-            setattr(obj, seg, clone(child, safe=False))
-            cloned_targets.add(target_id)
-    _isolate_non_tpcp_subtree_params(cur_prefix, parameters, cloned_param_keys)
-    return _MISSING
-
-
-def _isolate_non_tpcp_nested_targets(
-    pipeline: BaseTpcpObject,
-    parameters: dict[str, Any],
-    *,
-    clone_existing_children: bool = True,
-) -> None:
-    """Clone only non-tpcp child objects targeted by nested ``set_params`` keys (e.g., ``clf__C``)."""
-    nested_keys = [k for k in parameters if "__" in k]
-    if not nested_keys:
-        return
-    cloned_targets: set[tuple[int, str] | tuple[int, str, str]] = set()
-    cloned_param_keys: set[str] = set()
-    for full_key in nested_keys:
-        parts = full_key.split("__")
-        obj: Any = pipeline
-        prefix = ""
-        idx = 0
-        while idx < len(parts) - 1 and isinstance(obj, BaseTpcpObject):
-            seg = parts[idx]
-            cur_prefix = f"{prefix}__{seg}" if prefix else seg
-            if seg in getattr(obj, "_composite_params", ()):
-                if idx + 1 >= len(parts) - 1:
-                    break
-                item_name = parts[idx + 1]
-                item_prefix = f"{cur_prefix}__{item_name}"
-                obj = _isolate_composite_child(
-                    obj,
-                    seg,
-                    item_name,
-                    cur_prefix,
-                    item_prefix,
-                    parameters,
-                    cloned_targets,
-                    cloned_param_keys,
-                    clone_existing_children=clone_existing_children,
-                )
-                if not isinstance(obj, BaseTpcpObject):
-                    _isolate_non_tpcp_subtree_params(item_prefix, parameters, cloned_param_keys)
-                prefix = item_prefix
-                idx += 2
-                continue
-
-            obj = _isolate_regular_child(
-                obj,
-                seg,
-                cur_prefix,
-                parameters,
-                cloned_targets,
-                cloned_param_keys,
-                clone_existing_children=clone_existing_children,
-            )
+            child = parameters[cur_prefix] if cur_prefix in parameters else getattr(obj, seg, _MISSING)
             prefix = cur_prefix
             idx += 1
+        if child is _MISSING:
+            return False
+        if not isinstance(child, BaseTpcpObject):
+            return True
+        obj = child
+    return False
+
+
+def _has_non_tpcp_nested_targets(pipeline: BaseTpcpObject, parameters: dict[str, Any] | None) -> bool:
+    """Return True if any nested ``__`` key in ``parameters`` crosses into a non-tpcp object."""
+    if not parameters:
+        return False
+    return any("__" in key and _key_targets_non_tpcp(pipeline, key, parameters) for key in parameters)

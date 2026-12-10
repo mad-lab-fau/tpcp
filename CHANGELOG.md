@@ -18,10 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Massive performance improvements across all primitives.
   (https://github.com/mad-lab-fau/tpcp/pull/176)
-- `Scorer`, `validate`, and `GridSearch` inference paths now use `reset()` semantics instead of unconditionally
-  deep-cloning so disabling `runtime_safety_checks` avoids deep-copying large read-only models during inference and
-  grid evaluation while still isolating nested non-tpcp `set_params` targets and keeping full deep cloning for
-  optimization and caching.
+- `Scorer`, `validate`, and `GridSearch` (when only tuning top-level or tpcp parameters) now use `reset()` semantics
+  instead of unconditionally deep-cloning, so disabling `runtime_safety_checks` avoids deep-copying large read-only
+  models during inference and grid evaluation while falling back to full `clone()` whenever a grid parameter targets
+  a nested non-tpcp estimator, and keeping full deep cloning for optimization and caching.
   (https://github.com/mad-lab-fau/tpcp/pull/177)
 
 ### Breaking
