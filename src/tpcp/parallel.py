@@ -80,6 +80,13 @@ class _ParallelResult:
 _parallel_side_channels_enabled: ContextVar[bool] = ContextVar("tpcp_parallel_side_channels_enabled", default=False)
 
 
+def _has_no_user_parallel_hooks() -> bool:
+    """Return True when no user-registered global callbacks or parallel side channels are active."""
+    if _PARALLEL_CONTEXT_CALLBACKS:
+        return False
+    return all(name.startswith(_TPCP_PARALLEL_NAME_PREFIX) for name in _PARALLEL_SIDE_CHANNELS)
+
+
 def _are_parallel_side_channels_enabled() -> bool:
     return _parallel_side_channels_enabled.get()
 

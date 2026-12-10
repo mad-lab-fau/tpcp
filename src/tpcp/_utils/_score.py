@@ -104,10 +104,12 @@ def _score(
         pipeline = pipeline.set_params(**parameters)
 
     score_context: dict[str, Any] = {}
+    data_labels = None
     with warning_error_context("score", context_provider=lambda: score_context):
         try:
             start_time = time.time()
-            score_context = {"data_labels": dataset.group_labels}
+            data_labels = dataset.group_labels
+            score_context = {"data_labels": data_labels}
             agg_scores, single_scores = scorer(pipeline, dataset)
             score_time = time.time() - start_time
         except Exception as e:
@@ -120,13 +122,13 @@ def _score(
     if return_times:
         result["debug__score_time"] = score_time
     if return_data_labels:
-        result["data_labels"] = dataset.group_labels
+        result["data_labels"] = data_labels
     if return_parameters:
         result["parameters"] = parameters
     return result
 
 
-def _optimize_and_score(
+def _optimize_and_score(  # noqa: C901, PLR0915
     optimizer: BaseOptimize,
     scorer: Scorer,
     train_set: Dataset,
@@ -176,10 +178,12 @@ def _optimize_and_score(
     optimize_params_clean: dict = optimize_params or {}
 
     optimize_context: dict[str, Any] = {}
+    train_labels = None
     with warning_error_context("optimize", context_provider=lambda: optimize_context):
         try:
             start_time = time.time()
-            optimize_context = {"data_labels": train_set.group_labels}
+            train_labels = train_set.group_labels
+            optimize_context = {"data_labels": train_labels}
             optimizer = _cached_optimize(
                 optimizer, train_set, hyperparameters, pure_parameters, memory, optimize_params_clean
             )
@@ -191,15 +195,19 @@ def _optimize_and_score(
     # Because, we need to set the parameters on the optimized pipeline and not the input pipeline we strip the
     # naming prefix.
     striped_paras = _get_nested_paras(pure_parameters, "pipeline")
-    optimizer.optimized_pipeline_.set_params(**striped_paras)
+    if striped_paras:
+        optimizer.optimized_pipeline_.set_params(**striped_paras)
     # We also set the parameters of the input pipeline to make it seem that all parameters were set from the
     # beginning.
-    optimizer = optimizer.set_params(**pure_parameters)
+    if pure_parameters:
+        optimizer = optimizer.set_params(**pure_parameters)
 
     test_score_context: dict[str, Any] = {}
+    test_labels = None
     with warning_error_context("test_score", context_provider=lambda: test_score_context):
         try:
-            test_score_context = {"data_labels": test_set.group_labels}
+            test_labels = test_set.group_labels
+            test_score_context = {"data_labels": test_labels}
             agg_scores, single_scores = scorer(optimizer.optimized_pipeline_, test_set)
             score_time = time.time() - optimize_time - start_time
         except Exception as e:
@@ -213,7 +221,7 @@ def _optimize_and_score(
         train_score_context: dict[str, Any] = {}
         with warning_error_context("train_score", context_provider=lambda: train_score_context):
             try:
-                train_score_context = {"data_labels": train_set.group_labels}
+                train_score_context = {"data_labels": train_labels}
                 train_agg_scores, train_single_scores = scorer(optimizer.optimized_pipeline_, train_set)
             except Exception as e:
                 raise TestError("Testing failed.") from e
@@ -225,8 +233,8 @@ def _optimize_and_score(
     if return_data_labels:
         # Note we always return the train data attribute as it is interesting information independent of the train
         # score and has 0 runtime impact.
-        result["train__data_labels"] = train_set.group_labels
-        result["test__data_labels"] = test_set.group_labels
+        result["train__data_labels"] = train_labels
+        result["test__data_labels"] = test_labels
     if return_optimizer:
         # This is the actual trained optimizer. This means that `optimizer.optimized_pipeline_` contains the actual
         # instance of the trained pipeline.
@@ -259,6 +267,12 @@ def _cached_optimize(
     ) -> BaseOptimize:
         _ = opti
         return optimizer.set_params(**hyperparas).optimize(data, **optimize_params)
+
+    if not pure_parameters:
+        if memory.store_backend is None:
+            return optimizer.set_params(**hyperparameters).optimize(data, **optimize_paras)
+        optimize_func = memory.cache(cachable_optimize)
+        return optimize_func(type(optimizer), hyperparameters, data, optimize_paras)
 
     optimize_func = memory.cache(cachable_optimize)
     # Optimization must never modify pure parameters, or we have a problem.

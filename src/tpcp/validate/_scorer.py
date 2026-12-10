@@ -27,7 +27,7 @@ from tpcp._pipeline import PipelineT
 from tpcp._utils._general import _passthrough
 from tpcp.exceptions import ScorerFailedError, ValidationError
 from tpcp.misc import iter_with_warning_error_context, warning_error_context
-from tpcp.parallel import Parallel, delayed
+from tpcp.parallel import Parallel, _has_no_user_parallel_hooks, delayed
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -130,14 +130,23 @@ class Aggregator(BaseTpcpObject, Generic[T]):
                 f"to be wrapped in an aggregator of type {type(self)}. "
                 f"However, we encountered the following additional types: {encountered_types}"
             )
-        config_hash = custom_hash(self.get_params(deep=False))
-        if not all(custom_hash(v.get_params(deep=False)) == config_hash for v in values):
-            raise ValidationError(
-                f"Based on the first value encountered for the scoring value {_key_name}, we expected all values to be "
-                f"to be wrapped in an aggregator of type {type(self)} with the same configuration. "
-                "However, we encountered at least one value with a different configuration. "
-                f"Expected configuration should be {self.get_params()}"
-            )
+        config_params = self.get_params(deep=False)
+        config_hash = None
+        for v in values:
+            if v is self:
+                continue
+            v_params = v.get_params(deep=False)
+            if v_params.keys() == config_params.keys() and all(v_params[k] is config_params[k] for k in config_params):
+                continue
+            if config_hash is None:
+                config_hash = custom_hash(config_params)
+            if custom_hash(v_params) != config_hash:
+                raise ValidationError(
+                    f"Based on the first value encountered for the scoring value {_key_name}, we expected all values "
+                    f"to be to be wrapped in an aggregator of type {type(self)} with the same configuration. "
+                    "However, we encountered at least one value with a different configuration. "
+                    f"Expected configuration should be {self.get_params()}"
+                )
 
     def _get_emtpy_instance(self) -> Self:
         """Return an empty instance of the aggregator with the same config, but no value."""
@@ -409,7 +418,7 @@ class Scorer(Generic[PipelineT, DatasetT], BaseTpcpObject):
             return agg_scores.get("__single__", agg_scores), raw_scores.get("__single__")
         return agg_scores, raw_scores
 
-    def _score(self, pipeline: PipelineT, dataset: DatasetT):
+    def _score(self, pipeline: PipelineT, dataset: DatasetT):  # noqa: C901
         def per_datapoint(i, d):
             group_label = None
             group_label_available = False
@@ -433,27 +442,54 @@ class Scorer(Generic[PipelineT, DatasetT], BaseTpcpObject):
             return i, score
 
         scores: list[ScoreType] = []
+        datapoints: list[DatasetT] = []
 
-        pbar = partial(tqdm, total=len(dataset), desc="Datapoints") if self.progress_bar else _passthrough
-        parallel = Parallel(
-            n_jobs=self.n_jobs, verbose=self.verbose, pre_dispatch=self.pre_dispatch, return_as="generator"
-        )
-        with parallel:
-            score_results = pbar(parallel(delayed(per_datapoint)(i, d) for i, d in enumerate(dataset)))
-            for make_context, (i, r) in iter_with_warning_error_context(score_results):
+        if self.n_jobs in (None, 1) and self.verbose == 0 and _has_no_user_parallel_hooks():
+            if self.progress_bar:
+                dp_iter = tqdm(enumerate(dataset), total=len(dataset), desc="Datapoints")
+            else:
+                dp_iter = enumerate(dataset)
+            callback = self.single_score_callback
+            for i, d in dp_iter:
+                datapoints.append(d)
+                _, r = per_datapoint(i, d)
                 scores.append(r)
-                if self.single_score_callback:
-                    with make_context("single_score_callback"):
-                        self.single_score_callback(
+                if callback:
+                    with warning_error_context("single_score_callback", {"i": i}):
+                        callback(
                             step=i,
                             scores=tuple(scores),
                             scorer=self,
                             pipeline=pipeline,
                             dataset=dataset,
                         )
+        else:
+            pbar = partial(tqdm, total=len(dataset), desc="Datapoints") if self.progress_bar else _passthrough
+            parallel = Parallel(
+                n_jobs=self.n_jobs, verbose=self.verbose, pre_dispatch=self.pre_dispatch, return_as="generator"
+            )
+
+            def _iter_datapoints():
+                for i, d in enumerate(dataset):
+                    datapoints.append(d)
+                    yield delayed(per_datapoint)(i, d)
+
+            with parallel:
+                score_results = pbar(parallel(_iter_datapoints()))
+                for make_context, (i, r) in iter_with_warning_error_context(score_results):
+                    scores.append(r)
+                    if self.single_score_callback:
+                        with make_context("single_score_callback"):
+                            self.single_score_callback(
+                                step=i,
+                                scores=tuple(scores),
+                                scorer=self,
+                                pipeline=pipeline,
+                                dataset=dataset,
+                            )
 
         agg_scores, raw_scores = self._aggregate(
-            _check_and_invert_score_dict(scores, self.default_aggregator), list(dataset)
+            _check_and_invert_score_dict(scores, self.default_aggregator), datapoints
         )
         if self.final_aggregator:
             return self.final_aggregator(agg_scores, raw_scores, pipeline, dataset)
@@ -500,6 +536,15 @@ def _test_single_score_value(scores: list[any], default_agg: Aggregator):
     if any(isinstance(s, dict) for s in scores):
         raise _non_homogeneous_scoring_error
     if not isinstance(scores[0], Aggregator):
+        agg_cls = type(default_agg)
+        if (
+            agg_cls.__call__ is Aggregator.__call__
+            and agg_cls._assert_is_all_valid is Aggregator._assert_is_all_valid
+            and agg_cls.get_value is Aggregator.get_value
+        ):
+            # Wrapping every raw score in default_agg(s) would clone default_agg len(scores) times and hash
+            # every identical clone just to unwrap the original values right back out.
+            return default_agg.clone(), list(scores)
         # If the score is not wrapped in an aggregator, we wrap it in the default aggregator.
         scores = [default_agg(s) for s in scores]
     scores[0]._assert_is_all_valid(scores, "single score")

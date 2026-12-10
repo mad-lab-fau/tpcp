@@ -43,7 +43,7 @@ from tpcp._utils._general import (
 from tpcp._utils._score import _optimize_and_score, _score
 from tpcp.exceptions import PotentialUserErrorWarning
 from tpcp.misc import iter_with_warning_error_context
-from tpcp.parallel import Parallel, delayed
+from tpcp.parallel import Parallel, _has_no_user_parallel_hooks, delayed
 from tpcp.validate import BaseDatasetSplitter
 from tpcp.validate._cross_val_helper import _normalize_splitter
 from tpcp.validate._scorer import ScorerTypes, _validate_scorer
@@ -434,25 +434,42 @@ class GridSearch(BaseOptimize[PipelineT, DatasetT], Generic[PipelineT, DatasetT]
         else:
             pbar = _passthrough
 
-        def tasks():
-            for make_context, paras in iter_with_warning_error_context(self.parameter_grid):
+        if self.n_jobs in (None, 1) and _has_no_user_parallel_hooks():
+            results = []
+            for make_context, paras in pbar(iter_with_warning_error_context(self.parameter_grid)):
                 with make_context("parameter_candidate", {"parameters": paras}):
-                    # delayed snapshots the active context; yield only after it has closed.
-                    task = delayed(_score)(
-                        self.pipeline.clone(),
-                        dataset,
-                        scoring,
-                        paras,
-                        return_parameters=True,
-                        return_data_labels=True,
-                        return_times=True,
+                    results.append(
+                        _score(
+                            self.pipeline.clone(),
+                            dataset,
+                            scoring,
+                            paras,
+                            return_parameters=True,
+                            return_data_labels=True,
+                            return_times=True,
+                        )
                     )
-                yield task
+        else:
 
-        parallel = Parallel(n_jobs=self.n_jobs, pre_dispatch=self.pre_dispatch, return_as="generator")
-        with parallel:
-            # Evaluate each parameter combination
-            results = list(pbar(parallel(tasks())))
+            def tasks():
+                for make_context, paras in iter_with_warning_error_context(self.parameter_grid):
+                    with make_context("parameter_candidate", {"parameters": paras}):
+                        # delayed snapshots the active context; yield only after it has closed.
+                        task = delayed(_score)(
+                            self.pipeline.clone(),
+                            dataset,
+                            scoring,
+                            paras,
+                            return_parameters=True,
+                            return_data_labels=True,
+                            return_times=True,
+                        )
+                    yield task
+
+            parallel = Parallel(n_jobs=self.n_jobs, pre_dispatch=self.pre_dispatch, return_as="generator")
+            with parallel:
+                # Evaluate each parameter combination
+                results = list(pbar(parallel(tasks())))
         assert results is not None  # For the typechecker
         # We check here if all results are dicts. We only check the dtype of the first value, as the scorer should
         # have handled issues with non-uniform cases already.
