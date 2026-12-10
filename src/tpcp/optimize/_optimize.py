@@ -28,7 +28,7 @@ from tpcp._algorithm_utils import (
     _check_safe_optimize,
     _split_returns,
 )
-from tpcp._base import NOTHING, _get_annotated_fields_of_type
+from tpcp._base import NOTHING, _get_annotated_fields_of_type, _reset_for_inference
 from tpcp._config import _runtime_safety_checks
 from tpcp._dataset import DatasetT
 from tpcp._optimize import BaseOptimize
@@ -442,7 +442,7 @@ class GridSearch(BaseOptimize[PipelineT, DatasetT], Generic[PipelineT, DatasetT]
                     token = _runtime_safety_checks.set(_runtime_safety_checks.get())
                     try:
                         res = _score(
-                            self.pipeline.reset(),
+                            _reset_for_inference(self.pipeline),
                             dataset,
                             scoring,
                             paras,
@@ -460,7 +460,7 @@ class GridSearch(BaseOptimize[PipelineT, DatasetT], Generic[PipelineT, DatasetT]
                     with make_context("parameter_candidate", {"parameters": paras}):
                         # delayed snapshots the active context; yield only after it has closed.
                         task = delayed(_score)(
-                            self.pipeline.reset(),
+                            _reset_for_inference(self.pipeline),
                             dataset,
                             scoring,
                             paras,

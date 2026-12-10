@@ -1200,6 +1200,57 @@ def test_gridsearch_isolates_distinct_parameter_supplied_composite_paths_with_sa
     assert gs.gs_results_["agg__score"] == [5.0]
 
 
+def test_gridsearch_isolates_grid_supplied_estimator_below_sklearn_pipeline():
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.pipeline import Pipeline as SklearnPipeline
+
+    from tpcp import config_context
+
+    class UncopyableModel:
+        def __deepcopy__(self, memo):
+            raise AssertionError("deepcopy must not be called on untouched heavy model")
+
+    class SklearnWrapperPipeline(Pipeline):
+        def __init__(self, model, heavy):
+            self.model = model
+            self.heavy = heavy
+
+        def run(self, datapoint):
+            self.score_ = float(self.model.named_steps["clf"].C)
+            return self
+
+    heavy = UncopyableModel()
+    grid_clf = LogisticRegression(C=1.0)
+    pipe = SklearnWrapperPipeline(
+        model=SklearnPipeline([("clf", LogisticRegression(C=0.5))]),
+        heavy=heavy,
+    )
+
+    def score_func(p, d):
+        assert p.heavy is heavy
+        return p.safe_run(d).score_
+
+    gs = GridSearch(
+        pipe,
+        ParameterGrid(
+            {
+                "model__clf": [grid_clf],
+                "model__clf__C": [2.0, 7.0],
+            }
+        ),
+        scoring=score_func,
+        return_optimized=False,
+        progress_bar=False,
+    )
+
+    with config_context(runtime_safety_checks=False):
+        gs.optimize(DummyDataset())
+
+    assert grid_clf.C == 1.0
+    assert pipe.model.named_steps["clf"].C == 0.5
+    assert sorted(gs.gs_results_["agg__score"]) == [2.0, 7.0]
+
+
 def test_optimize_still_deep_clones_when_runtime_safety_checks_disabled():
     from tpcp import OptimizableParameter, config_context
 

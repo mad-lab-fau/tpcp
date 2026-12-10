@@ -721,9 +721,7 @@ class BaseTpcpObject(_BaseTpcpObject):
             cautious with threaded parallelism if a shared parameter object is not thread-safe.
 
         """
-        if _runtime_safety_checks.get():
-            return self.clone()
-        return _shallow_clone_tpcp_object(self)
+        return _reset_for_inference(self)
 
     def __repr_parameter__(self, name: str, value: Any) -> str:
         """Format a parameter for the __repr__ method.
@@ -1274,6 +1272,13 @@ def clone(algorithm: T, *, safe: bool = False) -> T:  # noqa: C901, PLR0911
     return _clone_non_tpcp(algorithm)
 
 
+def _reset_for_inference(algorithm: BaseTpcpObjectT) -> BaseTpcpObjectT:
+    """Library-owned reset for internal inference paths, safe even if a subclass defines a ``reset`` attribute."""
+    if _runtime_safety_checks.get():
+        return algorithm.clone()
+    return _shallow_clone(algorithm, safe=True)
+
+
 def _shallow_clone_tpcp_object(
     algorithm: BaseTpcpObjectT,
     _active: set[int] | None = None,
@@ -1282,29 +1287,36 @@ def _shallow_clone_tpcp_object(
     """Create a fresh ``BaseTpcpObject`` shell while keeping non-tpcp leaf parameter objects by reference."""
     klass = type(algorithm)
     default_get_params = klass.get_params is BaseTpcpObject.get_params
+    preallocated_shell: BaseTpcpObjectT | None = None
+    if _memo is not None and klass.__new__ is object.__new__:
+        preallocated_shell = object.__new__(klass)
+        _memo[id(algorithm)] = preallocated_shell
+
     if default_get_params:
         if not klass.__dict__.get("__tpcp_validated_hidden__", False):
             _recursive_validate(klass)
-        valid_fields = _get_param_names_tuple(klass)
-        new_object_params: dict[str, Any] = {}
-        for name in valid_fields:
-            val = getattr(algorithm, name)
-            if type(val) in _IMMUTABLE_ATOMIC_TYPES:
-                new_object_params[name] = val
-            elif _memo is not None:
-                new_object_params[name] = _shallow_clone_cyclic(val, safe=False, memo=_memo)
-            else:
-                new_object_params[name] = _shallow_clone(val, safe=False, _active=_active)
+        raw_params = {name: getattr(algorithm, name) for name in _get_param_names_tuple(klass)}
     else:
-        new_object_params = algorithm.get_params(deep=False)
-        for name, param in new_object_params.items():
-            if type(param) not in _IMMUTABLE_ATOMIC_TYPES:
-                if _memo is not None:
-                    new_object_params[name] = _shallow_clone_cyclic(param, safe=False, memo=_memo)
-                else:
-                    new_object_params[name] = _shallow_clone(param, safe=False, _active=_active)
+        raw_params = algorithm.get_params(deep=False)
 
-    new_object = klass(**new_object_params)
+    if _memo is not None:
+        new_object_params = {
+            name: val if type(val) in _IMMUTABLE_ATOMIC_TYPES else _shallow_clone_cyclic(val, safe=False, memo=_memo)
+            for name, val in raw_params.items()
+        }
+    else:
+        new_object_params = {
+            name: val if type(val) in _IMMUTABLE_ATOMIC_TYPES else _shallow_clone(val, safe=False, _active=_active)
+            for name, val in raw_params.items()
+        }
+
+    if preallocated_shell is not None:
+        preallocated_shell.__init__(**new_object_params)
+        new_object = preallocated_shell
+    else:
+        new_object = klass(**new_object_params)
+        if _memo is not None:
+            _memo[id(algorithm)] = new_object
     _verify_cloned_params(
         algorithm,
         new_object,
@@ -1397,6 +1409,16 @@ def _shallow_clone_cyclic(  # noqa: C901, PLR0911, PLR0912
     return new_frozenset
 
 
+def _rebuild_sequence_container(algorithm: T, algo_type: type, new_items: list[Any]) -> T:
+    if algo_type is list:
+        return cast("T", new_items)
+    if algo_type is tuple:
+        return cast("T", tuple(new_items))
+    if isinstance(algorithm, tuple) and hasattr(algorithm, "_asdict") and hasattr(algorithm, "_fields"):
+        return cast("T", algo_type(*new_items))
+    return cast("T", algo_type(new_items))
+
+
 def _shallow_clone(algorithm: T, *, safe: bool = False, _active: set[int] | None = None) -> T:  # noqa: C901, PLR0911, PLR0912
     """Recursively recreate ``BaseTpcpObject`` shells without deep-copying non-tpcp leaf objects."""
     algo_type = type(algorithm)
@@ -1408,11 +1430,15 @@ def _shallow_clone(algorithm: T, *, safe: bool = False, _active: set[int] | None
     if isinstance(algorithm, BaseTpcpObject):
         obj_id = id(algorithm)
         if _active is not None and obj_id in _active:
-            return algorithm
+            raise _CyclicTpcpContainerError(obj_id)
         active = _active if _active is not None else set()
         active.add(obj_id)
         try:
             return _shallow_clone_tpcp_object(algorithm, _active=active)
+        except _CyclicTpcpContainerError as exc:
+            if exc.root_id != obj_id:
+                raise
+            return cast("T", _shallow_clone_cyclic(algorithm, safe=safe, memo={}))
         finally:
             active.discard(obj_id)
 
@@ -1446,15 +1472,7 @@ def _shallow_clone(algorithm: T, *, safe: bool = False, _active: set[int] | None
                 new_items.append(new_a)
             if not changed:
                 return algorithm
-            if algo_type is list:
-                return cast("T", new_items)
-            if algo_type is tuple:
-                return cast("T", tuple(new_items))
-            if isinstance(algorithm, tuple):
-                if hasattr(algorithm, "_asdict") and hasattr(algorithm, "_fields"):
-                    return cast("T", algo_type(*new_items))
-                return cast("T", algo_type(new_items))
-            return cast("T", algo_type(new_items))
+            return _rebuild_sequence_container(algorithm, algo_type, new_items)
         except _CyclicTpcpContainerError as exc:
             if exc.root_id != obj_id:
                 raise
