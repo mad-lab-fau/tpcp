@@ -244,3 +244,94 @@ def test_dataframe_hash_is_stable_and_detects_metadata_change(frame):
     assert custom_hash(frame) == original_hash
     frame.attrs["unit"] = "g"
     assert custom_hash(frame) != original_hash
+
+
+class _SlottedNoDict:
+    __slots__ = ("a", "b")
+
+    def __init__(self, a, b):
+        self.a = a
+        self.b = b
+
+
+class _NoisyState:
+    def __init__(self, val):
+        self.val = val
+
+    def __getstate__(self):
+        print("NOISY_HASH_STATE")
+        return {"val": self.val}
+
+
+class _CustomInt(int):
+    pass
+
+
+def test_fast_hash_dict_key_order_and_mixed_keys():
+    assert custom_hash({"a": 1, "b": 2}) == custom_hash({"b": 2, "a": 1})
+    assert custom_hash({1: "a", "2": "b"}) == custom_hash({"2": "b", 1: "a"})
+
+
+def test_fast_hash_distinguishes_types_and_edge_scalars():
+    values = [1, 1.0, True, False, None, 0.0, -0.0, "1", b"1", [1, 2], (1, 2), {1, 2}, frozenset({1, 2}), _CustomInt(1)]
+    digests = [custom_hash(v) for v in values]
+    assert len(set(digests)) == len(values)
+
+
+def test_fast_hash_set_and_frozenset_order_independent():
+    assert custom_hash({"a", "b", "c"}) == custom_hash({"c", "a", "b"})
+    assert custom_hash(frozenset({1, 2, 3})) == custom_hash(frozenset({3, 1, 2}))
+
+
+def test_fast_hash_dataframe_consolidation_and_special_dtypes():
+    df_consolidated = pd.DataFrame({"a": [1.0, 2.0], "b": [3.0, 4.0]})
+    df_incremental = pd.DataFrame({"a": [1.0, 2.0]})
+    df_incremental["b"] = [3.0, 4.0]
+    assert custom_hash(df_consolidated) == custom_hash(df_incremental)
+
+    # Masked Int64 with differing underlying garbage under NA must still hash identically.
+    s1 = pd.Series([1, None, 3], dtype="Int64")
+    s2 = pd.Series([1, 999, 3], dtype="Int64")
+    s2.iloc[1] = pd.NA
+    assert custom_hash(s1) == custom_hash(s2)
+
+    # Timezone-aware DatetimeIndex must distinguish timezones.
+    idx_utc = pd.date_range("2025-01-01", periods=3, tz="UTC")
+    idx_berlin = idx_utc.tz_convert("Europe/Berlin")
+    assert custom_hash(idx_utc) != custom_hash(idx_berlin)
+
+    # MultiIndex DataFrame detects level and name changes.
+    mi = pd.MultiIndex.from_tuples([("a", 1), ("b", 2)], names=["k1", "k2"])
+    df_mi = pd.DataFrame({"v": [10, 20]}, index=mi)
+    h1 = custom_hash(df_mi)
+    df_mi2 = df_mi.copy()
+    df_mi2.index = df_mi2.index.set_names(["k1", "other"])
+    assert custom_hash(df_mi2) != h1
+
+
+def test_fast_hash_structured_unicode_and_object_array_cycles():
+    arr = np.array([(1, 2.0)], dtype=[("α", "i4"), ("β", "f8")])
+    assert custom_hash(arr) == custom_hash(arr.copy())
+    arr2 = np.array([(1, 2.0)], dtype=[("α", "i4"), ("γ", "f8")])
+    assert custom_hash(arr) != custom_hash(arr2)
+
+    rec_arr = np.empty(1, dtype=object)
+    rec_arr[0] = rec_arr
+    with pytest.raises(ValueError, match="does not support hashing of self-referential objects"):
+        custom_hash(rec_arr)
+
+    rec_list = []
+    rec_list.append(rec_list)
+    with pytest.raises(ValueError, match="does not support hashing of self-referential objects"):
+        custom_hash((rec_list,))
+
+
+def test_fast_hash_slotted_objects_and_stdout_suppression(capsys):
+    assert custom_hash(_SlottedNoDict(1, 2)) == custom_hash(_SlottedNoDict(1, 2))
+    assert custom_hash(_SlottedNoDict(1, 2)) != custom_hash(_SlottedNoDict(1, 3))
+
+    h1 = custom_hash(_NoisyState(5))
+    h2 = custom_hash(_NoisyState(6))
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert h1 != h2
