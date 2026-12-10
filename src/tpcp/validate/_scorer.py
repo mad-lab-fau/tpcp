@@ -17,10 +17,12 @@ from typing import (
 
 import numpy as np
 import pandas as pd
+from joblib import effective_n_jobs
 from tqdm.auto import tqdm
 
 from tpcp import NOTHING
 from tpcp._base import BaseTpcpObject, _Nothing, cf
+from tpcp._config import _action_safety_checks
 from tpcp._dataset import Dataset, DatasetT
 from tpcp._hash import custom_hash
 from tpcp._pipeline import PipelineT
@@ -442,17 +444,24 @@ class Scorer(Generic[PipelineT, DatasetT], BaseTpcpObject):
             return i, score
 
         scores: list[ScoreType] = []
-        datapoints: list[DatasetT] = []
 
-        if self.n_jobs in (None, 1) and self.verbose == 0 and _has_no_user_parallel_hooks():
+        if (
+            self.n_jobs in (None, 1)
+            and effective_n_jobs(self.n_jobs) == 1
+            and self.verbose == 0
+            and _has_no_user_parallel_hooks()
+        ):
             if self.progress_bar:
                 dp_iter = tqdm(enumerate(dataset), total=len(dataset), desc="Datapoints")
             else:
                 dp_iter = enumerate(dataset)
             callback = self.single_score_callback
             for i, d in dp_iter:
-                datapoints.append(d)
-                _, r = per_datapoint(i, d)
+                token = _action_safety_checks.set(_action_safety_checks.get())
+                try:
+                    _, r = per_datapoint(i, d)
+                finally:
+                    _action_safety_checks.reset(token)
                 scores.append(r)
                 if callback:
                     with warning_error_context("single_score_callback", {"i": i}):
@@ -469,13 +478,8 @@ class Scorer(Generic[PipelineT, DatasetT], BaseTpcpObject):
                 n_jobs=self.n_jobs, verbose=self.verbose, pre_dispatch=self.pre_dispatch, return_as="generator"
             )
 
-            def _iter_datapoints():
-                for i, d in enumerate(dataset):
-                    datapoints.append(d)
-                    yield delayed(per_datapoint)(i, d)
-
             with parallel:
-                score_results = pbar(parallel(_iter_datapoints()))
+                score_results = pbar(parallel(delayed(per_datapoint)(i, d) for i, d in enumerate(dataset)))
                 for make_context, (i, r) in iter_with_warning_error_context(score_results):
                     scores.append(r)
                     if self.single_score_callback:
@@ -488,9 +492,13 @@ class Scorer(Generic[PipelineT, DatasetT], BaseTpcpObject):
                                 dataset=dataset,
                             )
 
-        agg_scores, raw_scores = self._aggregate(
-            _check_and_invert_score_dict(scores, self.default_aggregator), datapoints
+        inverted_scores = _check_and_invert_score_dict(scores, self.default_aggregator)
+        needs_datapoints = type(self)._aggregate is not Scorer._aggregate or any(
+            type(agg).aggregate not in (FloatAggregator.aggregate, _NoAgg.aggregate)
+            for agg, _ in inverted_scores.values()
         )
+        datapoints: list[DatasetT] = list(dataset) if needs_datapoints else []
+        agg_scores, raw_scores = self._aggregate(inverted_scores, datapoints)
         if self.final_aggregator:
             return self.final_aggregator(agg_scores, raw_scores, pipeline, dataset)
         return agg_scores, raw_scores

@@ -17,7 +17,7 @@ from typing import (
 )
 
 import numpy as np
-from joblib import Memory
+from joblib import Memory, effective_n_jobs
 from numpy.ma import MaskedArray
 from scipy.stats import rankdata
 from sklearn.model_selection import BaseCrossValidator, ParameterGrid
@@ -29,6 +29,7 @@ from tpcp._algorithm_utils import (
     _split_returns,
 )
 from tpcp._base import NOTHING, _get_annotated_fields_of_type
+from tpcp._config import _action_safety_checks
 from tpcp._dataset import DatasetT
 from tpcp._optimize import BaseOptimize
 from tpcp._parameters import Parameter, _ParaTypes
@@ -434,12 +435,13 @@ class GridSearch(BaseOptimize[PipelineT, DatasetT], Generic[PipelineT, DatasetT]
         else:
             pbar = _passthrough
 
-        if self.n_jobs in (None, 1) and _has_no_user_parallel_hooks():
+        if self.n_jobs in (None, 1) and effective_n_jobs(self.n_jobs) == 1 and _has_no_user_parallel_hooks():
             results = []
             for make_context, paras in pbar(iter_with_warning_error_context(self.parameter_grid)):
                 with make_context("parameter_candidate", {"parameters": paras}):
-                    results.append(
-                        _score(
+                    token = _action_safety_checks.set(_action_safety_checks.get())
+                    try:
+                        res = _score(
                             self.pipeline.clone(),
                             dataset,
                             scoring,
@@ -448,7 +450,9 @@ class GridSearch(BaseOptimize[PipelineT, DatasetT], Generic[PipelineT, DatasetT]
                             return_data_labels=True,
                             return_times=True,
                         )
-                    )
+                    finally:
+                        _action_safety_checks.reset(token)
+                    results.append(res)
         else:
 
             def tasks():

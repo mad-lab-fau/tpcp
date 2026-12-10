@@ -335,3 +335,84 @@ def test_fast_hash_slotted_objects_and_stdout_suppression(capsys):
     captured = capsys.readouterr()
     assert captured.out == ""
     assert h1 != h2
+
+
+class _CustomListWithAttr(list):
+    def __init__(self, items, tag=0):
+        super().__init__(items)
+        self.tag = tag
+
+
+class _CustomDictWithAttr(dict):
+    def __init__(self, data, tag=0):
+        super().__init__(data)
+        self.tag = tag
+
+
+class _StreamReducer:
+    def __init__(self, xs):
+        self.xs = xs
+
+    def __reduce__(self):
+        return (list, (), None, iter(self.xs))
+
+
+def test_fast_hash_builtin_subclasses_and_reduced_stream_boundaries():
+    # Built-in subclasses preserve both their built-in payload and attribute dict
+    assert custom_hash(_CustomInt(1)) != custom_hash(_CustomInt(2))
+    assert custom_hash(_CustomListWithAttr([1, 2], tag=1)) != custom_hash(_CustomListWithAttr([1, 3], tag=1))
+    assert custom_hash(_CustomListWithAttr([1, 2], tag=1)) != custom_hash(_CustomListWithAttr([1, 2], tag=2))
+    assert custom_hash(_CustomDictWithAttr({"a": 1}, tag=1)) != custom_hash(_CustomDictWithAttr({"a": 2}, tag=1))
+
+    # Reduced listitem streams must be unambiguously delimited
+    from collections import deque
+
+    assert custom_hash([_StreamReducer([1]), _StreamReducer([2])]) != custom_hash(
+        [_StreamReducer([1, _StreamReducer([])]), 2]
+    )
+    assert custom_hash([deque(), deque([deque()])]) != custom_hash([deque([deque()]), deque()])
+
+
+def test_fast_hash_numpy_strides_structured_scalars_and_reordered_fields():
+    # C-order vs Fortran-order strides are distinguished
+    c_arr = np.arange(6).reshape(2, 3)
+    f_arr = np.asfortranarray(c_arr)
+    assert custom_hash(c_arr) != custom_hash(f_arr)
+
+    # Structured NumPy scalars retain field definitions
+    s_a = np.array([(1,)], dtype=[("a", "i4")])[0]
+    s_b = np.array([(1,)], dtype=[("b", "i4")])[0]
+    assert custom_hash(s_a) != custom_hash(s_b)
+
+    # Out-of-order / non-contiguous structured field slices hash cleanly without ValueError
+    reordered = np.zeros(1, dtype=[("a", "i4"), ("b", "i4")])[["b", "a"]]
+    assert custom_hash(reordered) == custom_hash(reordered)
+    assert custom_hash(reordered) != custom_hash(np.zeros(1, dtype=[("a", "i4"), ("b", "i4")]))
+
+
+def test_fast_hash_pandas_freq_flags_and_partial_attrs():
+    # DatetimeIndex / TimedeltaIndex frequency metadata is preserved
+    dt_with_freq = pd.date_range("2025-01-01", periods=3, freq="D")
+    dt_no_freq = pd.DatetimeIndex(dt_with_freq.to_numpy(), freq=None)
+    assert dt_with_freq.freq is not None
+    assert dt_no_freq.freq is None
+    assert custom_hash(dt_with_freq) != custom_hash(dt_no_freq)
+
+    td_with_freq = pd.timedelta_range("1D", periods=3, freq="D")
+    td_no_freq = pd.TimedeltaIndex(td_with_freq.to_numpy(), freq=None)
+    assert td_with_freq.freq is not None
+    assert td_no_freq.freq is None
+    assert custom_hash(td_with_freq) != custom_hash(td_no_freq)
+
+    # DataFrame and Series flags.allows_duplicate_labels is preserved
+    df = pd.DataFrame({"a": [1, 2]})
+    assert custom_hash(df) != custom_hash(df.set_flags(allows_duplicate_labels=False))
+    ser = pd.Series([1, 2], name="s")
+    assert custom_hash(ser) != custom_hash(ser.set_flags(allows_duplicate_labels=False))
+
+    # functools.partial custom attributes are preserved
+    p1 = functools.partial(abs)
+    p2 = functools.partial(abs)
+    p1.config = 1
+    p2.config = 2
+    assert custom_hash(p1) != custom_hash(p2)

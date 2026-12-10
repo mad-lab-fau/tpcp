@@ -133,7 +133,7 @@ class BaseTypedIterator(Algorithm, Generic[InputTypeT, DataclassT]):
         self.data_type = data_type
         self.aggregations = aggregations
 
-    def _iterate(  # noqa: PLR0912
+    def _iterate(
         self,
         iterable: Iterable[T],
         *,
@@ -183,21 +183,15 @@ class BaseTypedIterator(Algorithm, Generic[InputTypeT, DataclassT]):
         self.done_[iteration_name] = False
         data_type = self.data_type
         dc_fields = fields(data_type)
-        init_fields = [f for f in dc_fields if f.init]
         null_val = self.NULL_VALUE
-        can_use_pos_args = all(not f.kw_only for f in init_fields)
-        null_pos_args = (null_val,) * len(init_fields) if can_use_pos_args else ()
-        null_init_dict = {} if can_use_pos_args else {f.name: null_val for f in init_fields}
+        null_init_dict = {f.name: null_val for f in dc_fields if f.init}
         use_default_empty = type(self)._get_new_empty_object is BaseTypedIterator._get_new_empty_object
         use_default_report = type(self)._report_new_result is BaseTypedIterator._report_new_result
         raw_results = self._raw_results
         previous_i = getattr(self, "_warning_error_context_i", _NO_PREVIOUS_ITERATION_INDEX)
         try:
             for i, d in enumerate(iterable):
-                if use_default_empty:
-                    result_object = data_type(*null_pos_args) if can_use_pos_args else data_type(**null_init_dict)
-                else:
-                    result_object = self._get_new_empty_object()
+                result_object = data_type(**null_init_dict) if use_default_empty else self._get_new_empty_object()
                 result_tuple = TypedIteratorResultTuple(iteration_name, d, result_object, iteration_context or {})
                 if use_default_report:
                     raw_results.append(result_tuple)

@@ -10,9 +10,6 @@ from inspect import isclass
 from pickle import PicklingError
 from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeVar, cast, overload
 
-import numpy as np
-import pandas as pd
-
 from tpcp import Algorithm
 from tpcp._base import (
     NOTHING,
@@ -56,9 +53,7 @@ _TRULY_IMMUTABLE_SCALARS = frozenset(
     }
 )
 _OBJ_DIR = object.__dir__
-_OBJ_REDUCE_EX = object.__reduce_ex__
-_OBJ_REDUCE = object.__reduce__
-_OBJ_GETSTATE = object.__getstate__
+_OBJ_GETATTRIBUTE = object.__getattribute__
 _BASE_NO_RESULT_CLASSES = frozenset({object, _BaseTpcpObject, BaseTpcpObject, Algorithm})
 
 
@@ -72,7 +67,7 @@ def _is_deeply_immutable(val: Any) -> bool:
     return False
 
 
-def _immutable_equal(a: Any, b: Any) -> bool:
+def _immutable_equal(a: Any, b: Any) -> bool:  # noqa: PLR0911
     """Exact type- and bit-preserving equality matching ``custom_hash`` for deeply immutable values."""
     if a is b:
         return True
@@ -81,82 +76,13 @@ def _immutable_equal(a: Any, b: Any) -> bool:
         return False
     if ta is float:
         return _PACK_d(a) == _PACK_d(b)
+    if ta is complex:
+        return _PACK_d(a.real) == _PACK_d(b.real) and _PACK_d(a.imag) == _PACK_d(b.imag)
+    if ta is range:
+        return a.start == b.start and a.stop == b.stop and a.step == b.step
     if ta is tuple:
         return len(a) == len(b) and all(_immutable_equal(x, y) for x, y in zip(a, b, strict=True))
     return a == b
-
-
-def _only_parameter_attrs_present(obj: BaseTpcpObject, active: set[int]) -> bool:  # noqa: PLR0911
-    """Return True if we can guarantee ``custom_hash(obj.clone()) == custom_hash(obj)`` without cloning."""
-    cls = type(obj)
-    if (
-        cls.get_params is not BaseTpcpObject.get_params
-        or getattr(cls.__clone_param__, "__func__", None) is not BaseTpcpObject.__clone_param__.__func__
-        or cls.__reduce_ex__ is not _OBJ_REDUCE_EX
-        or cls.__reduce__ is not _OBJ_REDUCE
-        or cls.__getstate__ is not _OBJ_GETSTATE
-        or not getattr(cls.__init__, "__tpcp_wrapped__", False)
-    ):
-        return False
-    inst_dict = getattr(obj, "__dict__", None)
-    if inst_dict is None or obj.__getstate__() is not inst_dict:
-        return False
-    param_names = _get_param_names_tuple(cls)
-    if len(inst_dict) != len(param_names):
-        return False
-    for name in param_names:
-        if name not in inst_dict:
-            return False
-    obj_id = id(obj)
-    if obj_id in active:
-        return False
-    active.add(obj_id)
-    try:
-        for name in param_names:
-            if not _value_is_clone_invariant(inst_dict[name], active):
-                return False
-    finally:
-        active.remove(obj_id)
-    return True
-
-
-_OBJECT_DTYPE = np.dtype("O")
-
-
-def _value_is_clone_invariant(val: Any, active: set[int]) -> bool:  # noqa: PLR0911
-    """Return True when cloning ``val`` is guaranteed to preserve its exact serialized state."""
-    t = type(val)
-    if t in _TRULY_IMMUTABLE_SCALARS:
-        return True
-    if isinstance(val, BaseTpcpObject):
-        return _only_parameter_attrs_present(val, active)
-    if t is np.ndarray:
-        return not val.dtype.hasobject
-    if t is pd.DataFrame:
-        return not val.attrs and all(d != _OBJECT_DTYPE for d in val.dtypes)
-    if t is pd.Series:
-        return not val.attrs and val.dtype != _OBJECT_DTYPE
-    if t is list or t is tuple:
-        val_id = id(val)
-        if val_id in active:
-            return False
-        active.add(val_id)
-        try:
-            return all(_value_is_clone_invariant(x, active) for x in val)
-        finally:
-            active.remove(val_id)
-    if t is dict:
-        val_id = id(val)
-        if val_id in active:
-            return False
-        active.add(val_id)
-        try:
-            return all(
-                _value_is_clone_invariant(k, active) and _value_is_clone_invariant(v, active) for k, v in val.items()
-            )
-        finally:
-            active.remove(val_id)
-    return False
 
 
 @overload
@@ -270,7 +196,7 @@ def get_results(instance: Algorithm) -> dict[str, Any]:  # noqa: C901
 
     """
     cls = type(instance)
-    if cls.__dir__ is _OBJ_DIR:
+    if cls.__dir__ is _OBJ_DIR and cls.__getattribute__ is _OBJ_GETATTRIBUTE:
         class_trailing = _collect_class_trailing_attrs(cls)
         attrs: dict[str, Any] = {}
         inst_dict = getattr(instance, "__dict__", None)
@@ -302,7 +228,7 @@ def get_results(instance: Algorithm) -> dict[str, Any]:  # noqa: C901
 def is_action_applied(instance: Algorithm) -> bool:
     """Check if the action method was already called/results were generated."""
     cls = type(instance)
-    if cls.__dir__ is _OBJ_DIR:
+    if cls.__dir__ is _OBJ_DIR and cls.__getattribute__ is _OBJ_GETATTRIBUTE:
         inst_dict = getattr(instance, "__dict__", None)
         if inst_dict is not None:
             for name, val in inst_dict.items():
@@ -332,6 +258,7 @@ def _check_safe_run(algorithm: AlgorithmT, old_method: Callable, *args: Any, **k
     before_mutables: list[Any] = []
     mutable_names: list[str] = []
     before_immutables: list[tuple[str, Any]] = []
+    before_keys: Any = None
     if use_fast_params:
         if not algo_cls.__dict__.get("__tpcp_validated_hidden__", False):
             _recursive_validate(algo_cls)
@@ -352,7 +279,7 @@ def _check_safe_run(algorithm: AlgorithmT, old_method: Callable, *args: Any, **k
             else:
                 mutable_names.append(k)
                 before_mutables.append(v)
-        before_keys = before_paras.keys()
+        before_keys = set(before_paras)
         before_mutable_hash = _fast_hash_sequence(before_mutables) if before_mutables else None
 
     # In this case the method is already bound and we do not need to pass the algo as first argument
@@ -562,16 +489,14 @@ def _check_safe_optimize(  # noqa: C901, PLR0912
             "itself! Normally, this method should return `self`."
         )
     # Check that no non-parameter attributes were changed/added during optimization.
-    # When we can prove clone-invariance directly from __dict__ keys, skip cloning and double hashing.
-    if not _only_parameter_attrs_present(optimized_algorithm, set()):
-        after_hash = custom_hash(optimized_algorithm)
-        after_hash_after_clone = custom_hash(optimized_algorithm.clone())
-        if after_hash_after_clone != after_hash:
-            raise RuntimeError(
-                "Optimizing seems to have changed class attributes that are not parameters (i.e. not provided in the "
-                "`__init__`). "
-                "This can lead to unexpected issues!"
-            )
+    after_hash = custom_hash(optimized_algorithm)
+    after_hash_after_clone = custom_hash(optimized_algorithm.clone())
+    if after_hash_after_clone != after_hash:
+        raise RuntimeError(
+            "Optimizing seems to have changed class attributes that are not parameters (i.e. not provided in the "
+            "`__init__`). "
+            "This can lead to unexpected issues!"
+        )
 
     # Check which parameters have been modified.
     # Only parameters marked as "Optimizable" are allowed to change.

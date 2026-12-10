@@ -1018,3 +1018,15 @@ def test_dataset_handles_nans_duplicates_and_negative_indexing():
     # Native Python int scalars in group_label (JSON-serializable)
     assert type(ds_dups[0].group_label.b) is int
     assert type(ds_dups.group_labels[0].b) is int
+
+    # Nullable StringDtype with pd.NA must not fail boolean checks in is_single
+    df_nullable_str = pd.DataFrame({"g": pd.Series(["a", pd.NA], dtype="string"), "v": [1, 2]})
+    ds_nullable = Dataset(subset_index=df_nullable_str, groupby_cols="g")
+    assert ds_nullable.is_single("g") is False
+    assert ds_nullable.is_single_group() is False
+
+    # Object-dtype distinct missing sentinels [None, np.nan] must match len(ds) / pandas groupby semantics
+    df_mixed_na = pd.DataFrame({"g": pd.Series([None, np.nan], dtype=object), "v": [1, 2]})
+    ds_mixed_na = Dataset(subset_index=df_mixed_na, groupby_cols="g")
+    assert ds_mixed_na.is_single("g") == (len(ds_mixed_na) == 1)
+    assert ds_mixed_na.is_single_group() == (len(ds_mixed_na) == 1)
