@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 
 from joblib import Memory
 
-from tpcp._base import BaseTpcpObject, clone, reset
+from tpcp._base import _IMMUTABLE_ATOMIC_TYPES, BaseTpcpObject, clone, reset
 from tpcp._config import _runtime_safety_checks
 from tpcp._hash import custom_hash
 from tpcp._utils._general import _get_nested_paras
@@ -371,27 +371,59 @@ def _isolate_composite_child(
     return _MISSING
 
 
-def _isolate_prefixed_param_values(
-    parameters: dict[str, Any], nested_keys: list[str], cloned_param_keys: set[str]
+def _isolate_non_tpcp_subtree_params(
+    boundary_prefix: str, parameters: dict[str, Any], cloned_param_keys: set[str]
 ) -> None:
-    """Clone grid-supplied non-tpcp values also mutated by deeper keys (e.g., ``model__clf`` + ``model__clf__C``)."""
-    for key in list(parameters):
-        if key in cloned_param_keys or isinstance(parameters[key], BaseTpcpObject):
-            continue
-        key_prefix = f"{key}__"
-        if any(other.startswith(key_prefix) for other in nested_keys):
+    """Clone parameter values passed under a non-tpcp estimator boundary when multiple keys target that subtree."""
+    sub_prefix = f"{boundary_prefix}__"
+    sub_keys = [k for k in parameters if k.startswith(sub_prefix)]
+    if len(sub_keys) <= 1:
+        return
+    for key in sub_keys:
+        if key not in cloned_param_keys and type(parameters[key]) not in _IMMUTABLE_ATOMIC_TYPES:
             parameters[key] = clone(parameters[key], safe=False)
             cloned_param_keys.add(key)
 
 
-def _isolate_non_tpcp_nested_targets(pipeline: BaseTpcpObject, parameters: dict[str, Any]) -> None:  # noqa: C901
+def _isolate_regular_child(
+    obj: BaseTpcpObject,
+    seg: str,
+    cur_prefix: str,
+    parameters: dict[str, Any],
+    cloned_targets: set[tuple[int, str] | tuple[int, str, str]],
+    cloned_param_keys: set[str],
+) -> Any:
+    """Resolve and isolate one step through a regular attribute; returns next TPCP object or ``_MISSING``."""
+    if cur_prefix in parameters:
+        if cur_prefix not in cloned_param_keys and not isinstance(parameters[cur_prefix], BaseTpcpObject):
+            parameters[cur_prefix] = clone(parameters[cur_prefix], safe=False)
+            cloned_param_keys.add(cur_prefix)
+        child = parameters[cur_prefix]
+        if isinstance(child, BaseTpcpObject):
+            return child
+        _isolate_non_tpcp_subtree_params(cur_prefix, parameters, cloned_param_keys)
+        return _MISSING
+
+    child = getattr(obj, seg, _MISSING)
+    if child is _MISSING:
+        return _MISSING
+    if isinstance(child, BaseTpcpObject):
+        return child
+    target_id = (id(obj), seg)
+    if target_id not in cloned_targets:
+        setattr(obj, seg, clone(child, safe=False))
+        cloned_targets.add(target_id)
+    _isolate_non_tpcp_subtree_params(cur_prefix, parameters, cloned_param_keys)
+    return _MISSING
+
+
+def _isolate_non_tpcp_nested_targets(pipeline: BaseTpcpObject, parameters: dict[str, Any]) -> None:
     """Clone only non-tpcp child objects targeted by nested ``set_params`` keys (e.g., ``clf__C``)."""
     nested_keys = [k for k in parameters if "__" in k]
     if not nested_keys:
         return
     cloned_targets: set[tuple[int, str] | tuple[int, str, str]] = set()
     cloned_param_keys: set[str] = set()
-    _isolate_prefixed_param_values(parameters, nested_keys, cloned_param_keys)
     for full_key in nested_keys:
         parts = full_key.split("__")
         obj: Any = pipeline
@@ -408,26 +440,12 @@ def _isolate_non_tpcp_nested_targets(pipeline: BaseTpcpObject, parameters: dict[
                 obj = _isolate_composite_child(
                     obj, seg, item_name, cur_prefix, item_prefix, parameters, cloned_targets, cloned_param_keys
                 )
+                if not isinstance(obj, BaseTpcpObject):
+                    _isolate_non_tpcp_subtree_params(item_prefix, parameters, cloned_param_keys)
                 prefix = item_prefix
                 idx += 2
                 continue
 
-            if cur_prefix in parameters:
-                if cur_prefix not in cloned_param_keys and not isinstance(parameters[cur_prefix], BaseTpcpObject):
-                    parameters[cur_prefix] = clone(parameters[cur_prefix], safe=False)
-                    cloned_param_keys.add(cur_prefix)
-                obj = parameters[cur_prefix]
-            else:
-                child = getattr(obj, seg, _MISSING)
-                if child is _MISSING:
-                    break
-                if isinstance(child, BaseTpcpObject):
-                    obj = child
-                else:
-                    target_id = (id(obj), seg)
-                    if target_id not in cloned_targets:
-                        setattr(obj, seg, clone(child, safe=False))
-                        cloned_targets.add(target_id)
-                    break
+            obj = _isolate_regular_child(obj, seg, cur_prefix, parameters, cloned_targets, cloned_param_keys)
             prefix = cur_prefix
             idx += 1
