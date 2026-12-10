@@ -111,6 +111,7 @@ class _LibTypes:
     """Cached references to optional scientific library types, invalidated only if sys.modules entries change."""
 
     __slots__ = (
+        "keras_mod",
         "np_generic",
         "np_memmap",
         "np_mod",
@@ -130,7 +131,10 @@ class _LibTypes:
         "pd_series",
         "pd_string_array",
         "tf_keras_model",
+        "tf_keras_scope",
+        "tf_keras_serialize",
         "tf_mod",
+        "tf_tensor",
         "torch_mod",
         "torch_nn_module",
         "torch_tensor",
@@ -159,7 +163,11 @@ class _LibTypes:
         self.torch_nn_module = None
         self.torch_tensor = None
         self.tf_mod = None
+        self.keras_mod = None
         self.tf_keras_model = None
+        self.tf_keras_scope = None
+        self.tf_keras_serialize = None
+        self.tf_tensor = None
 
     def refresh(self) -> None:
         modules = sys.modules
@@ -237,9 +245,32 @@ class _LibTypes:
                 self.torch_nn_module = self.torch_tensor = None
 
         tf_mod = modules.get("tensorflow")
-        if tf_mod is not self.tf_mod:
-            self.tf_mod = tf_mod
-            self.tf_keras_model = getattr(getattr(tf_mod, "keras", None), "Model", None) if tf_mod is not None else None
+        keras_mod = modules.get("keras")
+        if tf_mod is not self.tf_mod or keras_mod is not self.keras_mod:
+            self._refresh_tf_keras(tf_mod, keras_mod)
+
+    def _refresh_tf_keras(self, tf_mod: Any, keras_mod: Any) -> None:
+        self.tf_mod = tf_mod
+        self.keras_mod = keras_mod
+        self.tf_tensor = getattr(tf_mod, "Tensor", None) if tf_mod is not None else None
+        effective_keras = getattr(tf_mod, "keras", None) if tf_mod is not None else keras_mod
+        self.tf_keras_model = getattr(effective_keras, "Model", None) if effective_keras is not None else None
+        self.tf_keras_scope = None
+        self.tf_keras_serialize = None
+        if tf_mod is not None:
+            try:
+                from tensorflow.python.keras.utils.generic_utils import (
+                    SharedObjectSavingScope,
+                    serialize_keras_object,
+                )
+
+                self.tf_keras_scope = SharedObjectSavingScope
+                self.tf_keras_serialize = serialize_keras_object
+            except ImportError:
+                pass
+        if self.tf_keras_serialize is None and keras_mod is not None:
+            saving = getattr(keras_mod, "saving", None)
+            self.tf_keras_serialize = getattr(saving, "serialize_keras_object", None)
 
 
 _LIB = _LibTypes()
@@ -917,31 +948,58 @@ def _hash_obj(  # noqa: C901, PLR0911, PLR0912, PLR0915
             active.remove(val_id)
         return
 
-    # 7. PyTorch & TensorFlow special handling
+    # 7. PyTorch & TensorFlow/Keras special handling
     if lib.torch_nn_module is not None and isinstance(val, lib.torch_nn_module):
         update(b"TM")
         state_dict = val.state_dict()
         torch_tensor = lib.torch_tensor
-        converted = {k: v.cpu().detach().numpy() if isinstance(v, torch_tensor) else v for k, v in state_dict.items()}
+        converted = {k: v.detach().cpu().numpy() if isinstance(v, torch_tensor) else v for k, v in state_dict.items()}
         _hash_dict(converted, hasher, update, active, coerce_mmap, lib)
         return
     if lib.torch_tensor is not None and isinstance(val, lib.torch_tensor):
         update(b"TT")
-        _hash_numpy_array(val.cpu().detach().numpy(), hasher, update, active, coerce_mmap, lib)
+        _hash_numpy_array(val.detach().cpu().numpy(), hasher, update, active, coerce_mmap, lib)
         return
-    if lib.tf_keras_model is not None and isinstance(val, lib.tf_keras_model):
-        from tensorflow.python.keras.utils.generic_utils import SharedObjectSavingScope, serialize_keras_object
-
+    if lib.tf_keras_model is not None and isinstance(val, lib.tf_keras_model) and lib.tf_keras_serialize is not None:
         update(b"TF")
-        with SharedObjectSavingScope():
-            _hash_obj(
-                [t.__name__, serialize_keras_object(val), val.get_weights()],
-                hasher,
-                update,
-                active,
-                coerce_mmap,
-                lib,
-            )
+        if lib.tf_keras_scope is not None:
+            with lib.tf_keras_scope():
+                serialized_cfg = lib.tf_keras_serialize(val)
+        else:
+            serialized_cfg = lib.tf_keras_serialize(val)
+        _hash_str(t.__name__, update)
+        _hash_obj(serialized_cfg, hasher, update, active, coerce_mmap, lib)
+        weights = getattr(val, "weights", None)
+        if weights is not None:
+            update(_PACK_BQ(_TAG_LIST, len(weights)))
+            for w in weights:
+                raw_w = getattr(w, "value", w)
+                if hasattr(raw_w, "read_value"):
+                    raw_w = raw_w.read_value()
+                arr = None
+                if hasattr(raw_w, "_numpy"):
+                    try:
+                        arr = raw_w._numpy()
+                    except Exception:  # noqa: BLE001
+                        arr = None
+                if arr is None:
+                    arr = w.numpy()
+                _hash_numpy_array(arr, hasher, update, active, coerce_mmap, lib, include_strides=False)
+            update(b"]")
+        else:
+            _hash_obj(val.get_weights(), hasher, update, active, coerce_mmap, lib)
+        return
+    if lib.tf_tensor is not None and isinstance(val, lib.tf_tensor):
+        update(b"TFT")
+        arr = None
+        if hasattr(val, "_numpy"):
+            try:
+                arr = val._numpy()
+            except Exception:  # noqa: BLE001
+                arr = None
+        if arr is None:
+            arr = val.numpy()
+        _hash_numpy_array(arr, hasher, update, active, coerce_mmap, lib, include_strides=False)
         return
 
     # 8. General objects (BaseTpcpObject, sklearn BaseEstimator, dataclasses, custom classes, Cython objects, etc.)

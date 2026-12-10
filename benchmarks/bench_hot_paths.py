@@ -626,11 +626,100 @@ def compare_results(base_path: Path, new_path: Path) -> None:
     print(f"  {'OVERALL':<14} {overall:>7.2f}x  ({(1.0 - 1.0 / overall) * 100.0:>5.1f}% faster)")
 
 
+def build_dl_benchmarks() -> list[BenchSpec]:
+    """Optional PyTorch & TensorFlow/Keras benchmarks (enabled via --include-dl)."""
+    specs: list[BenchSpec] = []
+
+    class _ModelPipe(Pipeline):
+        def __init__(self, model: Any, threshold: float = 0.5) -> None:
+            self.model = model
+            self.threshold = threshold
+
+        def run(self, datapoint: Any) -> _ModelPipe:
+            self.result_ = datapoint
+            return self
+
+    try:
+        import torch
+        from torch import nn
+    except ImportError:
+        torch = None
+        nn = None
+
+    if torch is not None and nn is not None:
+        torch_small = nn.Sequential(nn.Linear(128, 256), nn.BatchNorm1d(256), nn.ReLU(), nn.Linear(256, 64))
+        torch_large = nn.Sequential(
+            nn.Linear(1024, 2048),
+            nn.BatchNorm1d(2048),
+            nn.ReLU(),
+            nn.Linear(2048, 2048),
+            nn.BatchNorm1d(2048),
+            nn.ReLU(),
+            nn.Linear(2048, 2048),
+            nn.ReLU(),
+            nn.Linear(2048, 128),
+        )
+        pipe_ts = _ModelPipe(torch_small)
+        pipe_tl = _ModelPipe(torch_large)
+        specs.extend(
+            [
+                BenchSpec("dl", "clone_torch_small", lambda: clone(torch_small)),
+                BenchSpec("dl", "clone_torch_large_10M", lambda: clone(torch_large)),
+                BenchSpec("dl", "hash_torch_small", lambda: custom_hash(torch_small)),
+                BenchSpec("dl", "hash_torch_large_10M", lambda: custom_hash(torch_large)),
+                BenchSpec("dl", "safe_run_torch_small", lambda: pipe_ts.safe_run(1)),
+                BenchSpec("dl", "safe_run_torch_large_10M", lambda: pipe_tl.safe_run(1)),
+            ]
+        )
+
+    try:
+        from tensorflow import keras
+    except ImportError:
+        keras = None
+
+    if keras is not None:
+        keras_small = keras.Sequential(
+            [
+                keras.layers.Input(shape=(128,)),
+                keras.layers.Dense(256, activation="relu"),
+                keras.layers.BatchNormalization(),
+                keras.layers.Dense(64),
+            ]
+        )
+        keras_small(np.zeros((2, 128), dtype=np.float32))
+        keras_large = keras.Sequential(
+            [
+                keras.layers.Input(shape=(1024,)),
+                keras.layers.Dense(2048, activation="relu"),
+                keras.layers.BatchNormalization(),
+                keras.layers.Dense(2048, activation="relu"),
+                keras.layers.Dense(2048, activation="relu"),
+                keras.layers.Dense(128),
+            ]
+        )
+        keras_large(np.zeros((2, 1024), dtype=np.float32))
+        pipe_ks = _ModelPipe(keras_small)
+        pipe_kl = _ModelPipe(keras_large)
+        specs.extend(
+            [
+                BenchSpec("dl", "clone_keras_small", lambda: clone(keras_small)),
+                BenchSpec("dl", "clone_keras_large_10M", lambda: clone(keras_large)),
+                BenchSpec("dl", "hash_keras_small", lambda: custom_hash(keras_small)),
+                BenchSpec("dl", "hash_keras_large_10M", lambda: custom_hash(keras_large)),
+                BenchSpec("dl", "safe_run_keras_small", lambda: pipe_ks.safe_run(1)),
+                BenchSpec("dl", "safe_run_keras_large_10M", lambda: pipe_kl.safe_run(1)),
+            ]
+        )
+
+    return specs
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Benchmark TPCP hot paths.")
     parser.add_argument("--output", type=Path, help="Write JSON results to this path.")
     parser.add_argument("--compare", nargs=2, type=Path, metavar=("BEFORE", "AFTER"), help="Compare two JSON files.")
     parser.add_argument("--filter", type=str, default="", help="Only run benchmarks whose name/category matches.")
+    parser.add_argument("--include-dl", action="store_true", help="Include optional PyTorch & Keras benchmarks.")
     parser.add_argument("--repeats", type=int, default=5, help="Number of timing repeats per benchmark.")
     parser.add_argument("--target-seconds", type=float, default=0.06, help="Target time per repeat.")
     args = parser.parse_args()
@@ -640,6 +729,8 @@ def main() -> int:
         return 0
 
     specs = build_benchmarks()
+    if args.include_dl:
+        specs.extend(build_dl_benchmarks())
     if args.filter:
         flt = args.filter.lower()
         specs = [s for s in specs if flt in s.name.lower() or flt in s.category.lower()]

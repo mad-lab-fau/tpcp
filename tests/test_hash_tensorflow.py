@@ -104,3 +104,38 @@ def test_container_tensor(tensorflow_objects, c):
 def test_dict_tensor(tensorflow_objects):
     tmp = {"a": tensorflow_objects}
     assert custom_hash(tmp) == custom_hash(clone(tmp))
+
+
+def test_clone_keras_functional_unbuilt_and_weight_independence():
+    inp = tf.keras.Input(shape=(4,))
+    dense = Dense(4, kernel_initializer=GlorotUniform(seed=7))
+    out = tf.keras.layers.Add()([dense(inp), dense(inp)])
+    fm = tf.keras.Model(inp, out)
+    fm_clone = clone(fm)
+    x = tf.ones((2, 4))
+    numpy.testing.assert_allclose(fm(x).numpy(), fm_clone(x).numpy())
+    fm_clone.weights[0].assign(tf.zeros_like(fm_clone.weights[0]))
+    assert not numpy.array_equal(fm.weights[0].numpy(), fm_clone.weights[0].numpy())
+    assert custom_hash(fm) != custom_hash(fm_clone)
+
+    # Unbuilt Sequential preserves initializer config cleanly
+    unbuilt = Sequential([Dense(4, kernel_initializer=GlorotUniform(seed=11))])
+    unbuilt_clone = clone(unbuilt)
+    assert unbuilt_clone.get_config() == unbuilt.get_config()
+
+
+def test_safe_run_detects_keras_weight_mutation():
+    from tpcp import Pipeline
+
+    class MutatingKerasPipe(Pipeline):
+        def __init__(self, model):
+            self.model = model
+
+        def run(self, datapoint):
+            self.model.weights[0].assign_add(tf.ones_like(self.model.weights[0]))
+            self.result_ = datapoint
+            return self
+
+    pipe = MutatingKerasPipe(create_model())
+    with pytest.raises(ValueError, match="did modify the parameters"):
+        pipe.safe_run(1)

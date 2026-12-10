@@ -1076,7 +1076,48 @@ def _is_builtin_class_instance(obj: Any) -> bool:
     return type(obj).__module__ == "builtins"
 
 
-def _clone_non_tpcp(obj: Any) -> Any:
+def _clone_keras_model(obj: Any, keras_mod: Any) -> Any:  # noqa: C901
+    """Clone a Keras model, avoiding wasted random weight initialization and NumPy round-trips when possible."""
+    src_weights = getattr(obj, "weights", None)
+    if getattr(obj, "built", False) and src_weights:
+        saved_inits: list[tuple[Any, dict[str, Any]]] = []
+
+        def _zero_init_clone_fn(layer: Any) -> Any:
+            cfg = layer.get_config()
+            orig_inits: dict[str, Any] = {}
+            for k, v in list(cfg.items()):
+                if k.endswith("_initializer") and v is not None and hasattr(layer, k):
+                    orig_inits[k] = getattr(layer, k)
+                    cfg[k] = "zeros"
+            new_layer = type(layer).from_config(cfg)
+            if orig_inits:
+                saved_inits.append((new_layer, orig_inits))
+            return new_layer
+
+        try:
+            model_copy = keras_mod.models.clone_model(obj, clone_function=_zero_init_clone_fn)
+            for new_layer, orig_inits in saved_inits:
+                for k, orig_val in orig_inits.items():
+                    setattr(new_layer, k, copy.deepcopy(orig_val))
+        except Exception:  # noqa: BLE001 - custom layers may not accept temporary zero initializers
+            model_copy = keras_mod.models.clone_model(obj)
+    else:
+        model_copy = keras_mod.models.clone_model(obj)
+
+    dst_weights = getattr(model_copy, "weights", None)
+    if src_weights and dst_weights and len(dst_weights) == len(src_weights):
+        try:
+            for dst, src in zip(dst_weights, src_weights, strict=True):
+                dst.assign(src)
+        except Exception:  # noqa: BLE001 - fall back to Keras set_weights if variable shapes/types differ
+            model_copy.set_weights(obj.get_weights())
+        else:
+            return model_copy
+    model_copy.set_weights(obj.get_weights())
+    return model_copy
+
+
+def _clone_non_tpcp(obj: Any) -> Any:  # noqa: PLR0911
     """Clone a non-BaseTpcpObject leaf value, preserving deep-copy semantics."""
     obj_type = type(obj)
     if obj_type in _IMMUTABLE_ATOMIC_TYPES:
@@ -1087,26 +1128,29 @@ def _clone_non_tpcp(obj: Any) -> Any:
     elif obj_type is pd.DataFrame or obj_type is pd.Series or isinstance(obj, pd.Index):
         return obj.copy(deep=True)
 
-    # Delay optional torch/tensorflow checks via sys.modules to avoid expensive imports.
+    # Delay optional torch/tensorflow/keras checks via sys.modules to avoid expensive imports.
     torch_mod = sys.modules.get("torch")
     if torch_mod is not None:
         nn_mod = getattr(torch_mod, "nn", None)
         if nn_mod is not None and isinstance(obj, nn_mod.Module):
-            # https://github.com/pytorch/tutorials/issues/2177
-            buffer = io.BytesIO()
-            torch_mod.save(obj, buffer)
-            buffer.seek(0)
-            model = torch_mod.load(buffer, weights_only=False)
-            buffer.close()
-            return model
+            try:
+                return copy.deepcopy(obj)
+            except RuntimeError:
+                # Non-leaf tensors (e.g. weight_norm) cannot be deepcopied directly:
+                # https://github.com/pytorch/tutorials/issues/2177
+                buffer = io.BytesIO()
+                torch_mod.save(obj, buffer)
+                buffer.seek(0)
+                model = torch_mod.load(buffer, weights_only=False)
+                buffer.close()
+                return model
 
     tf_mod = sys.modules.get("tensorflow")
-    if tf_mod is not None:
-        keras_mod = getattr(tf_mod, "keras", None)
-        if keras_mod is not None and isinstance(obj, keras_mod.Model):
-            model_copy = keras_mod.models.clone_model(obj)
-            model_copy.set_weights(obj.get_weights())
-            return model_copy
+    keras_mod = getattr(tf_mod, "keras", None) if tf_mod is not None else sys.modules.get("keras")
+    if keras_mod is not None:
+        keras_model_cls = getattr(keras_mod, "Model", None)
+        if keras_model_cls is not None and isinstance(obj, keras_model_cls):
+            return _clone_keras_model(obj, keras_mod)
 
     # Some libraries print to stdout during deepcopy; redirect to an in-memory null stream.
     old_stdout = sys.stdout
