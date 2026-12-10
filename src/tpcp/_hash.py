@@ -407,6 +407,7 @@ def _hash_numpy_dtype(
         _hash_obj(sub_shape, hasher, update, active, coerce_mmap, lib)
     else:
         update(b"DSTR")
+        _hash_class(dtype.type, hasher, update, active, coerce_mmap, lib)
         update(_PACK_BQQ(1 if dtype.isalignedstruct else 0, dtype.itemsize, len(dtype.names)))
         fields = dtype.fields
         for name in dtype.names:

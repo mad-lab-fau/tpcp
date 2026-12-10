@@ -391,6 +391,11 @@ def test_fast_hash_numpy_strides_structured_scalars_and_reordered_fields():
     assert custom_hash(reordered) == custom_hash(reordered)
     assert custom_hash(reordered) != custom_hash(np.zeros(1, dtype=[("a", "i4"), ("b", "i4")]))
 
+    # Structured array vs integer-backed structured view (distinct dtype.type) must hash differently
+    struct_base = np.zeros(1, dtype=[("a", "i4"), ("b", "i4")])
+    struct_int_view = struct_base.view(np.dtype(("i8", struct_base.dtype)))
+    assert custom_hash(struct_base) != custom_hash(struct_int_view)
+
     # Structured field dtype metadata and typed field titles are preserved
     dt_meta1 = np.dtype([("x", np.dtype("i4", metadata={"unit": "m"}))])
     dt_meta2 = np.dtype([("x", np.dtype("i4", metadata={"unit": "s"}))])
