@@ -11,6 +11,8 @@ _SAFETY_CHECK_TEST_FILES = frozenset(
     {
         "test_base.py",
         "test_config.py",
+        "test_hash_tensorflow.py",
+        "test_hash_torch.py",
         "test_safe_decorator.py",
         "test_scorer.py",
     }
