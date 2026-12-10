@@ -778,3 +778,51 @@ class TestWeirdScoringStuff:
         with pytest.raises(ScorerFailedError) as exc_info:
             Scorer(score_func)(pipe, ds)
         assert isinstance(exc_info.value.__cause__, AssertionError)
+
+    @pytest.mark.parametrize("runtime_safety_checks", [True, False])
+    def test_pipeline_with_reset_param_or_custom_reset_method_works(self, runtime_safety_checks):
+        from sklearn.model_selection import ParameterGrid
+
+        from tpcp import config_context
+        from tpcp.optimize import GridSearch
+        from tpcp.validate import validate
+
+        class PipelineWithResetParam(Pipeline):
+            def __init__(self, reset=True, scale=1.0):
+                self.reset = reset
+                self.scale = scale
+
+            def run(self, datapoint):
+                self.val_ = float(datapoint.index["value"].iloc[0]) * self.scale + (1.0 if self.reset else 0.0)
+                return self
+
+        class PipelineWithCustomResetMethod(Pipeline):
+            def __init__(self, scale=1.0):
+                self.scale = scale
+
+            def reset(self):
+                raise AssertionError("custom user reset() must not be invoked by TPCP internals")
+
+            def run(self, datapoint):
+                self.val_ = float(datapoint.index["value"].iloc[0]) * self.scale
+                return self
+
+        ds = DummyDataset()
+        with config_context(runtime_safety_checks=runtime_safety_checks):
+            p_param = PipelineWithResetParam(reset=True, scale=2.0)
+            assert validate(p_param, ds, scoring=lambda p, d: p.safe_run(d).val_, progress_bar=False)["agg__score"] == [
+                5.0
+            ]
+            gs = GridSearch(
+                p_param,
+                ParameterGrid({"scale": [1.0, 2.0]}),
+                scoring=lambda p, d: p.safe_run(d).val_,
+                return_optimized=False,
+                progress_bar=False,
+            ).optimize(ds)
+            assert gs.gs_results_["agg__score"].tolist() == [3.0, 5.0]
+
+            p_method = PipelineWithCustomResetMethod(scale=2.0)
+            assert validate(p_method, ds, scoring=lambda p, d: p.safe_run(d).val_, progress_bar=False)[
+                "agg__score"
+            ] == [4.0]

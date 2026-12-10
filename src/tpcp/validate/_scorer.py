@@ -21,7 +21,7 @@ from joblib import effective_n_jobs
 from tqdm.auto import tqdm
 
 from tpcp import NOTHING
-from tpcp._base import BaseTpcpObject, _Nothing, cf
+from tpcp._base import BaseTpcpObject, _Nothing, _reset_for_inference, cf
 from tpcp._config import _runtime_safety_checks
 from tpcp._dataset import Dataset, DatasetT
 from tpcp._hash import custom_hash
@@ -429,7 +429,7 @@ class Scorer(Generic[PipelineT, DatasetT], BaseTpcpObject):
                 group_label = d.group_label
                 group_label_available = True
                 with warning_error_context("datapoint", {"index": i, "group_label": group_label}):
-                    score = self.score_func(pipeline.reset(), d)
+                    score = self.score_func(_reset_for_inference(pipeline), d)
             except Exception as e:
                 group_label_display = "<unavailable>"
                 if group_label_available:

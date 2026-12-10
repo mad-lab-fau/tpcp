@@ -371,6 +371,19 @@ def _isolate_composite_child(
     return _MISSING
 
 
+def _isolate_prefixed_param_values(
+    parameters: dict[str, Any], nested_keys: list[str], cloned_param_keys: set[str]
+) -> None:
+    """Clone grid-supplied non-tpcp values also mutated by deeper keys (e.g., ``model__clf`` + ``model__clf__C``)."""
+    for key in list(parameters):
+        if key in cloned_param_keys or isinstance(parameters[key], BaseTpcpObject):
+            continue
+        key_prefix = f"{key}__"
+        if any(other.startswith(key_prefix) for other in nested_keys):
+            parameters[key] = clone(parameters[key], safe=False)
+            cloned_param_keys.add(key)
+
+
 def _isolate_non_tpcp_nested_targets(pipeline: BaseTpcpObject, parameters: dict[str, Any]) -> None:  # noqa: C901
     """Clone only non-tpcp child objects targeted by nested ``set_params`` keys (e.g., ``clf__C``)."""
     nested_keys = [k for k in parameters if "__" in k]
@@ -378,6 +391,7 @@ def _isolate_non_tpcp_nested_targets(pipeline: BaseTpcpObject, parameters: dict[
         return
     cloned_targets: set[tuple[int, str] | tuple[int, str, str]] = set()
     cloned_param_keys: set[str] = set()
+    _isolate_prefixed_param_values(parameters, nested_keys, cloned_param_keys)
     for full_key in nested_keys:
         parts = full_key.split("__")
         obj: Any = pipeline

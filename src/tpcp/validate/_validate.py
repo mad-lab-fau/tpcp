@@ -6,7 +6,7 @@ from typing import Any
 from sklearn.model_selection import BaseCrossValidator
 from tqdm.auto import tqdm
 
-from tpcp._base import _Default
+from tpcp._base import _Default, _reset_for_inference
 from tpcp._dataset import DatasetT
 from tpcp._optimize import BaseOptimize
 from tpcp._pipeline import PipelineT
@@ -212,7 +212,7 @@ def validate(
         )
 
     results = _score(
-        pipeline.reset(),
+        _reset_for_inference(pipeline),
         dataset,
         scoring,
         None,

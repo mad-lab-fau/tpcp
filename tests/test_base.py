@@ -1162,6 +1162,18 @@ def test_reset_deep_clones_by_default_and_shallow_clones_when_disabled():
         assert tuple_cycle_reset.model[1][0][0] is tuple_cycle_reset.model
         assert tuple_cycle_reset.model[1][0][0][0] is tuple_cycle_reset.model[0]
 
+        # Direct self-cycle through a 1-element tuple works identically via both obj.reset() and tpcp.reset(obj)
+        self_tuple_obj = LeafAlgo(model=None, weights=arr)
+        self_tuple_obj.result_ = "stale"
+        self_tuple_obj.model = (self_tuple_obj,)
+        for r_self in (self_tuple_obj.reset(), reset(self_tuple_obj, safe=True)):
+            assert r_self is not self_tuple_obj
+            assert not hasattr(r_self, "result_")
+            assert isinstance(r_self.model, tuple)
+            assert r_self.model[0] is r_self
+            assert not hasattr(r_self.model[0], "result_")
+            assert r_self.weights is arr
+
 
 def test_reset_raises_if_constructor_modifies_parameter():
     from tpcp import config_context

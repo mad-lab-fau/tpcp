@@ -292,7 +292,7 @@ def global_disk_cache(  # noqa: C901
                 cached_method = cached_action_method
                 setattr(self, _instance_level_disk_cache_key, cache_store)
 
-            new_instance = self.reset()
+            new_instance = self.clone()
             current_type = type(new_instance)
             try:
                 results = cached_method(
@@ -451,10 +451,10 @@ def global_ram_cache(  # noqa: C901
         @functools.lru_cache(max_n)
         def cached_action(__fake_self, __cache_only, hashable_args, hashable_kwargs):
             after_action_instance: Algorithm = action_method(
-                # Note: We need to reset the object here again.
+                # Note: We need to clone the object here again.
                 # the LRU cache seems to calculate the hash of the object only after the function call.
                 # So we need to make sure that the object is not modified in the meantime.
-                __fake_self.obj.reset(),
+                __fake_self.obj.clone(),
                 *hashable_args.obj,
                 **hashable_kwargs.obj,
             )
