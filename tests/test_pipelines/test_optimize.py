@@ -1103,3 +1103,78 @@ class TestOptimizeBase:
 
         mock_method.assert_called_with(ds)
         assert return_val == out
+
+
+def test_gridsearch_uses_reset_when_runtime_safety_checks_disabled_and_isolates_non_tpcp_targets():
+    from sklearn.linear_model import LogisticRegression
+
+    from tpcp import config_context
+
+    class UncopyableModel:
+        def __deepcopy__(self, memo):
+            raise AssertionError("deepcopy must not be called on untouched heavy model")
+
+    class HybridPipeline(Pipeline):
+        def __init__(self, model, clf, threshold=0.5):
+            self.model = model
+            self.clf = clf
+            self.threshold = threshold
+
+        def run(self, datapoint):
+            self.score_ = float(self.clf.C) + self.threshold + float(datapoint.index["value"].iloc[0])
+            return self
+
+    model = UncopyableModel()
+    orig_clf = LogisticRegression(C=1.0)
+    pipe = HybridPipeline(model=model, clf=orig_clf, threshold=0.5)
+    ds = DummyDataset()
+
+    def score_func(p, d):
+        assert p.model is model
+        p.safe_run(d)
+        return p.score_
+
+    gs = GridSearch(
+        pipe,
+        ParameterGrid({"threshold": [0.1, 0.2], "clf__C": [2.0, 5.0]}),
+        scoring=score_func,
+        return_optimized=False,
+        progress_bar=False,
+    )
+
+    with config_context(runtime_safety_checks=False):
+        gs.optimize(ds)
+
+    # Original pipeline and its sklearn estimator were never mutated by GridSearch
+    assert pipe.threshold == 0.5
+    assert orig_clf.C == 1.0
+    assert sorted(gs.gs_results_["agg__score"]) == [4.1, 4.2, 7.1, 7.2]
+
+
+def test_optimize_still_deep_clones_when_runtime_safety_checks_disabled():
+    from tpcp import OptimizableParameter, config_context
+
+    class MutatingOptPipeline(OptimizablePipeline):
+        weights: OptimizableParameter[list[int]]
+
+        def __init__(self, weights):
+            self.weights = weights
+
+        def self_optimize(self, dataset, **kwargs):
+            self.weights.append(99)
+            return self
+
+        def run(self, datapoint):
+            self.out_ = len(self.weights)
+            return self
+
+    orig_weights = [1, 2]
+    pipe = MutatingOptPipeline(weights=orig_weights)
+
+    with config_context(runtime_safety_checks=False):
+        opt = Optimize(pipe).optimize(DummyDataset())
+
+    # Optimization still deep-clones even when runtime_safety_checks=False
+    assert orig_weights == [1, 2]
+    assert pipe.weights == [1, 2]
+    assert opt.optimized_pipeline_.weights == [1, 2, 99]

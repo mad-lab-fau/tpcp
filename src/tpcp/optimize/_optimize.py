@@ -442,7 +442,7 @@ class GridSearch(BaseOptimize[PipelineT, DatasetT], Generic[PipelineT, DatasetT]
                     token = _runtime_safety_checks.set(_runtime_safety_checks.get())
                     try:
                         res = _score(
-                            self.pipeline.clone(),
+                            self.pipeline.reset(),
                             dataset,
                             scoring,
                             paras,
@@ -460,7 +460,7 @@ class GridSearch(BaseOptimize[PipelineT, DatasetT], Generic[PipelineT, DatasetT]
                     with make_context("parameter_candidate", {"parameters": paras}):
                         # delayed snapshots the active context; yield only after it has closed.
                         task = delayed(_score)(
-                            self.pipeline.clone(),
+                            self.pipeline.reset(),
                             dataset,
                             scoring,
                             paras,
