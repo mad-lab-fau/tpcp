@@ -289,9 +289,10 @@ def test_fast_hash_dataframe_consolidation_and_special_dtypes():
     df_incremental["b"] = [3.0, 4.0]
     assert custom_hash(df_consolidated) == custom_hash(df_incremental)
 
-    # Nullable Int64 Series hashes deterministically and distinguishes values.
+    # Masked Int64 with differing underlying garbage under NA must still hash identically.
     s1 = pd.Series([1, None, 3], dtype="Int64")
-    s2 = pd.Series([1, None, 3], dtype="Int64")
+    s2 = pd.Series([1, 999, 3], dtype="Int64")
+    s2.iloc[1] = pd.NA
     s3 = pd.Series([1, None, 4], dtype="Int64")
     assert custom_hash(s1) == custom_hash(s2)
     assert custom_hash(s1) != custom_hash(s3)
@@ -401,6 +402,22 @@ def test_fast_hash_numpy_strides_structured_scalars_and_reordered_fields():
     dt_title_int = np.dtype([((1, "x"), "i4")])
     dt_title_str = np.dtype([(("1", "x"), "i4")])
     assert custom_hash(np.zeros(1, dtype=dt_title_int)) != custom_hash(np.zeros(1, dtype=dt_title_str))
+
+    # Local functions inside NumPy dtype metadata hash without PicklingError
+    def _local_meta_fn_a(x):
+        return x + 1
+
+    def _local_meta_fn_b(x):
+        return x + 2
+
+    arr_local_a = np.zeros(1, dtype=np.dtype("i4", metadata={"fn": _local_meta_fn_a}))
+    arr_local_b = np.zeros(1, dtype=np.dtype("i4", metadata={"fn": _local_meta_fn_b}))
+    assert custom_hash(arr_local_a) == custom_hash(arr_local_a.copy())
+    assert custom_hash(arr_local_a) != custom_hash(arr_local_b)
+
+    arr_struct_local = np.zeros(1, dtype=np.dtype([("x", np.dtype("i4", metadata={"fn": _local_meta_fn_a}))]))
+    arr_struct_local_b = np.zeros(1, dtype=np.dtype([("x", np.dtype("i4", metadata={"fn": _local_meta_fn_b}))]))
+    assert custom_hash(arr_struct_local) != custom_hash(arr_struct_local_b)
 
 
 def test_fast_hash_pandas_freq_flags_and_partial_attrs():

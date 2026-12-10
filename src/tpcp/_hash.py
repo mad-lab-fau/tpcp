@@ -393,14 +393,37 @@ def _is_pure_python_state_type(cls: type) -> bool:
     return False
 
 
-def _hash_numpy_dtype(dtype: Any, hasher: Any, update: Any, coerce_mmap: bool, lib: _LibTypes) -> None:
-    """Hash a plain NumPy dtype directly; delegate structured/subarray/metadata dtypes to pickle fallback."""
-    if dtype.names is None and dtype.subdtype is None and dtype.metadata is None:
+def _hash_numpy_dtype(
+    dtype: Any, hasher: Any, update: Any, active: set[int], coerce_mmap: bool, lib: _LibTypes
+) -> None:
+    """Hash a NumPy dtype recursively, preserving fields, offsets, titles, subdtypes, and metadata."""
+    meta = dtype.metadata
+    if dtype.names is None and dtype.subdtype is None:
         _hash_str(dtype.str, update)
+    elif dtype.subdtype is not None:
+        sub_dt, sub_shape = dtype.subdtype
+        update(b"DSUB")
+        _hash_numpy_dtype(sub_dt, hasher, update, active, coerce_mmap, lib)
+        _hash_obj(sub_shape, hasher, update, active, coerce_mmap, lib)
+    else:
+        update(b"DSTR")
+        update(_PACK_BQQ(1 if dtype.isalignedstruct else 0, dtype.itemsize, len(dtype.names)))
+        fields = dtype.fields
+        for name in dtype.names:
+            _hash_str(name, update)
+            entry = fields[name]
+            update(_PACK_Q(entry[1]))
+            if len(entry) == 3:
+                update(b"T1")
+                _hash_obj(entry[2], hasher, update, active, coerce_mmap, lib)
+            else:
+                update(b"T0")
+            _hash_numpy_dtype(entry[0], hasher, update, active, coerce_mmap, lib)
+    if meta is None:
         update(b"M0")
-        return
-    update(b"DX")
-    _pickle_fallback(dtype, hasher, coerce_mmap, lib)
+    else:
+        update(b"M1")
+        _hash_dict(dict(meta), hasher, update, active, coerce_mmap, lib)
 
 
 def _hash_numpy_array(  # noqa: C901, PLR0912
@@ -420,7 +443,7 @@ def _hash_numpy_array(  # noqa: C901, PLR0912
     else:
         update(b"NP")
     dtype = arr.dtype
-    _hash_numpy_dtype(dtype, hasher, update, coerce_mmap, lib)
+    _hash_numpy_dtype(dtype, hasher, update, active, coerce_mmap, lib)
     shape = arr.shape
     ndim = len(shape)
     if ndim == 1:
@@ -465,12 +488,22 @@ def _hash_numpy_array(  # noqa: C901, PLR0912
 def _hash_pd_series_values(
     series: Any, hasher: Any, update: Any, active: set[int], coerce_mmap: bool, lib: _LibTypes
 ) -> None:
-    """Hash a pandas Series' values using public APIs for NumPy/StringDtype columns, else pickle fallback."""
+    """Hash a pandas Series' values using public APIs for NumPy, String, and nullable numeric/bool dtypes."""
     dtype = series.dtype
     if isinstance(dtype, (lib.np_dtype, lib.pd_string_dtype)):
         update(b"PV")
         _hash_str(str(dtype), update)
         _hash_numpy_array(series.to_numpy(), hasher, update, active, coerce_mmap, lib, include_strides=False)
+        return
+    np_dt = getattr(dtype, "numpy_dtype", None)
+    if isinstance(np_dt, lib.np_dtype) and np_dt.kind in ("i", "u", "f", "b"):
+        update(b"PM")
+        _hash_str(str(dtype), update)
+        fill = False if np_dt.kind == "b" else 0
+        _hash_numpy_array(series.isna().to_numpy(), hasher, update, active, coerce_mmap, lib, include_strides=False)
+        _hash_numpy_array(
+            series.to_numpy(dtype=np_dt, na_value=fill), hasher, update, active, coerce_mmap, lib, include_strides=False
+        )
         return
     _pickle_fallback(series, hasher, coerce_mmap, lib)
 
@@ -580,7 +613,7 @@ def _hash_obj(  # noqa: C901, PLR0911, PLR0912, PLR0915
             _hash_str(t.__module__, update)
             _hash_str(t.__qualname__, update)
             dtype = val.dtype
-            _hash_numpy_dtype(dtype, hasher, update, coerce_mmap, lib)
+            _hash_numpy_dtype(dtype, hasher, update, active, coerce_mmap, lib)
             if dtype.hasobject:
                 _hash_obj(val.item(), hasher, update, active, coerce_mmap, lib)
             else:

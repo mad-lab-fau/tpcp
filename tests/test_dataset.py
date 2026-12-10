@@ -1030,3 +1030,17 @@ def test_dataset_handles_nans_duplicates_and_negative_indexing():
     ds_mixed_na = Dataset(subset_index=df_mixed_na, groupby_cols="g")
     assert ds_mixed_na.is_single("g") == (len(ds_mixed_na) == 1)
     assert ds_mixed_na.is_single_group() == (len(ds_mixed_na) == 1)
+
+    # Datetime64 / timedelta64 grouping columns preserve pandas Timestamp/Timedelta labels on round-trip
+    df_dt = pd.DataFrame(
+        {
+            "ts": pd.date_range("2025-01-01", periods=3, freq="D"),
+            "td": pd.timedelta_range("1D", periods=3, freq="D"),
+        }
+    )
+    ds_dt = Dataset(subset_index=df_dt, groupby_cols="ts")
+    assert isinstance(ds_dt.group_labels[0].ts, pd.Timestamp)
+    assert ds_dt[0].group_label == ds_dt.group_labels[0]
+    assert len(ds_dt.get_subset(group_labels=[ds_dt[0].group_label])) == 1
+    assert isinstance(ds_dt.index_as_tuples()[0].ts, pd.Timestamp)
+    assert isinstance(ds_dt.index_as_tuples()[0].td, pd.Timedelta)
