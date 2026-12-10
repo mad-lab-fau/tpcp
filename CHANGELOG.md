@@ -6,6 +6,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Changed
+
+- Massive performance improvements across all primitives.
+  (https://github.com/mad-lab-fau/tpcp/pull/176)
+
 ## [3.6.0] - 2026-12-07
 
 ### Added
