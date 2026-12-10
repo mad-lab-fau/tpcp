@@ -46,6 +46,7 @@ from tpcp import (
     Pipeline,
     PurePara,
     cf,
+    clone,
     config_context,
     get_param_names,
     make_action_safe,
@@ -626,9 +627,9 @@ def compare_results(base_path: Path, new_path: Path) -> None:
     print(f"  {'OVERALL':<14} {overall:>7.2f}x  ({(1.0 - 1.0 / overall) * 100.0:>5.1f}% faster)")
 
 
-def build_dl_benchmarks() -> list[BenchSpec]:
+def build_dl_benchmarks() -> list[BenchmarkSpec]:
     """Optional PyTorch & TensorFlow/Keras benchmarks (enabled via --include-dl)."""
-    specs: list[BenchSpec] = []
+    specs: list[BenchmarkSpec] = []
 
     class _ModelPipe(Pipeline):
         def __init__(self, model: Any, threshold: float = 0.5) -> None:
@@ -663,12 +664,12 @@ def build_dl_benchmarks() -> list[BenchSpec]:
         pipe_tl = _ModelPipe(torch_large)
         specs.extend(
             [
-                BenchSpec("dl", "clone_torch_small", lambda: clone(torch_small)),
-                BenchSpec("dl", "clone_torch_large_10M", lambda: clone(torch_large)),
-                BenchSpec("dl", "hash_torch_small", lambda: custom_hash(torch_small)),
-                BenchSpec("dl", "hash_torch_large_10M", lambda: custom_hash(torch_large)),
-                BenchSpec("dl", "safe_run_torch_small", lambda: pipe_ts.safe_run(1)),
-                BenchSpec("dl", "safe_run_torch_large_10M", lambda: pipe_tl.safe_run(1)),
+                BenchmarkSpec("dl", "clone_torch_small", lambda: clone(torch_small)),
+                BenchmarkSpec("dl", "clone_torch_large_10M", lambda: clone(torch_large)),
+                BenchmarkSpec("dl", "hash_torch_small", lambda: custom_hash(torch_small)),
+                BenchmarkSpec("dl", "hash_torch_large_10M", lambda: custom_hash(torch_large)),
+                BenchmarkSpec("dl", "safe_run_torch_small", lambda: pipe_ts.safe_run(1)),
+                BenchmarkSpec("dl", "safe_run_torch_large_10M", lambda: pipe_tl.safe_run(1)),
             ]
         )
 
@@ -702,12 +703,12 @@ def build_dl_benchmarks() -> list[BenchSpec]:
         pipe_kl = _ModelPipe(keras_large)
         specs.extend(
             [
-                BenchSpec("dl", "clone_keras_small", lambda: clone(keras_small)),
-                BenchSpec("dl", "clone_keras_large_10M", lambda: clone(keras_large)),
-                BenchSpec("dl", "hash_keras_small", lambda: custom_hash(keras_small)),
-                BenchSpec("dl", "hash_keras_large_10M", lambda: custom_hash(keras_large)),
-                BenchSpec("dl", "safe_run_keras_small", lambda: pipe_ks.safe_run(1)),
-                BenchSpec("dl", "safe_run_keras_large_10M", lambda: pipe_kl.safe_run(1)),
+                BenchmarkSpec("dl", "clone_keras_small", lambda: clone(keras_small)),
+                BenchmarkSpec("dl", "clone_keras_large_10M", lambda: clone(keras_large)),
+                BenchmarkSpec("dl", "hash_keras_small", lambda: custom_hash(keras_small)),
+                BenchmarkSpec("dl", "hash_keras_large_10M", lambda: custom_hash(keras_large)),
+                BenchmarkSpec("dl", "safe_run_keras_small", lambda: pipe_ks.safe_run(1)),
+                BenchmarkSpec("dl", "safe_run_keras_large_10M", lambda: pipe_kl.safe_run(1)),
             ]
         )
 
