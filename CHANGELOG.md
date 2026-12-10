@@ -34,6 +34,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `runtime_safety_checks=`.
   (https://github.com/mad-lab-fau/tpcp/pull/177)
 
+### Migration Guide
+
+- **Update `action_safety_checks` to `runtime_safety_checks`:** Replace `action_safety_checks=` in `set_config(...)`
+  and `config_context(...)` (and `get_config()["action_safety_checks"]`) with `runtime_safety_checks`.
+- **Switch inference `.clone()` calls to `.reset()` (recommended):** In custom `Pipeline.run` and `Algorithm` action
+  methods, replace `.clone()` calls that only create a fresh instance for inference (e.g., `self.algorithm.clone()`
+  before `.detect(...)`) with `.reset()`. Keep `.clone()` before code that mutates parameters (`self_optimize`,
+  `set_params`). Updating existing pipelines is strongly recommended to unlock shallow-copy speedups for large models
+  and arrays.
+- **Recommended workflow for performance-critical work:** Keep `runtime_safety_checks=True` (the default) during
+  development, unit tests, and initial smoke tests to catch parameter mutations and state leaks, then disable it with
+  `tpcp.config_context(runtime_safety_checks=False)` or `tpcp.set_config(runtime_safety_checks=False)` for
+  performance-critical evaluations, grid searches, and inference runs.
+  See the [General Concepts guide](https://tpcp.readthedocs.io/en/latest/guides/general_concepts.html#runtime-safety-checks-and-performance)
+  and the [Action Safety & Resetting example](https://tpcp.readthedocs.io/en/latest/auto_examples/recipies/_09_action_safety.html)
+  for details.
+
 ## [3.6.0] - 2026-12-07
 
 ### Added

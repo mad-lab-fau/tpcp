@@ -48,7 +48,7 @@ Read this first, then load the focused sibling skill(s) you need:
 - Prefer `@make_action_safe` on custom action methods.
 - Prefer `@make_optimize_safe` and `Optimize(...)` for `self_optimize` pipelines.
 - Prefer `GridSearch`/`GridSearchCV`/`OptunaSearch` for brute-force or black-box search.
-- Once behavior is verified, use `config_context(runtime_safety_checks=False)` / `set_config(runtime_safety_checks=False)` to skip action safety checks and switch `reset()` to fast shallow copying during inference (explicit `clone()` and optimization checks stay active).
+- Keep `runtime_safety_checks=True` (default) during development, tests, and smoke tests; once confident your code does not unintentionally modify parameters, use `config_context(runtime_safety_checks=False)` / `set_config(runtime_safety_checks=False)` for performance-critical runs to skip action safety checks and switch `reset()` to fast shallow copying (explicit `clone()` and optimization checks stay active).
 
 ## Quick Triage
 

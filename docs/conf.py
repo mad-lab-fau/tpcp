@@ -172,7 +172,18 @@ intersphinx_mapping = {
     **intersphinx_module_mapping,
 }
 
-# Sphinx Gallary
+
+def _configure_tpcp_runtime_safety(gallery_conf, fname, when):  # noqa: ARG001
+    """Disable runtime safety checks for gallery examples that do not demonstrate them."""
+    import tpcp
+
+    if when == "before" and fname is not None and Path(fname).name != "_09_action_safety.py":
+        tpcp.set_config(runtime_safety_checks=False)
+    else:
+        tpcp.set_config(runtime_safety_checks=True)
+
+
+# Sphinx Gallery
 sphinx_gallery_conf = {
     "examples_dirs": ["../examples"],
     "gallery_dirs": ["./auto_examples"],
@@ -182,7 +193,9 @@ sphinx_gallery_conf = {
     "doc_module": ("tpcp",),
     "filename_pattern": re.escape(os.sep),
     "remove_config_comments": True,
-    "show_memory": True,
+    "show_memory": False,
+    "reset_modules": ("matplotlib", "seaborn", _configure_tpcp_runtime_safety),
+    "reset_modules_order": "both",
     "subsection_order": ExplicitOrder(
         [
             "../examples/datasets",

@@ -124,9 +124,14 @@ print("deep copy:", weighted.reset().weights is not shared_weights)
 # Configuring checks
 # ------------------
 # Runtime safety checks are enabled by default. Hashing or deep-cloning large
-# model parameters on every datapoint can take time. Once an algorithm's
-# behavior has been verified, disable checks with :func:`~tpcp.config_context`
-# to limit the change to a block.
+# model parameters on every datapoint can add significant overhead.
+#
+# **Recommended workflow:** Keep ``runtime_safety_checks=True`` during
+# development, unit tests, and initial smoke tests. Once you are confident that
+# your algorithms and pipelines do not unintentionally modify parameters,
+# disable checks for performance-critical runs (large-scale evaluations,
+# cross-validation, grid search, or deep-learning inference) using
+# :func:`~tpcp.config_context` to limit the change to a block.
 print(get_config())
 with config_context(runtime_safety_checks=False):
     detector = ThresholdDetector().detect(data)

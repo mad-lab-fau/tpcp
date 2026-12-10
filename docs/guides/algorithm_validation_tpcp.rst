@@ -88,6 +88,11 @@ A couple of things you should keep in mind:
 
 If you use multiprocessing via `n_jobs`, also review :ref:`multiprocessing_caveats`.
 
+.. tip::
+    For large-scale or performance-critical validations, keep ``runtime_safety_checks=True`` during initial smoke
+    tests and then wrap the full evaluation in ``with tpcp.config_context(runtime_safety_checks=False):`` once you are
+    confident your pipeline does not modify parameters. See :ref:`runtime_safety_checks`.
+
 Custom Scoring
 --------------
 In tpcp we assume that your problem is likely complex enough to require a custom scoring function.
