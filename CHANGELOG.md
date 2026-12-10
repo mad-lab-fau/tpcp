@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with all results and non-parameter attributes removed. With `runtime_safety_checks=True` (the default), `reset()`
   delegates to deep `clone()`; with `runtime_safety_checks=False`, it returns a shallow copy across nested tpcp
   objects without deep-copying non-tpcp parameter objects (such as trained models, arrays, or DataFrames).
+  (https://github.com/mad-lab-fau/tpcp/pull/177)
 
 ### Changed
 
@@ -20,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Scorer`, `validate`, `GridSearch`, and caching inference paths now call `reset()` instead of `clone()` so disabling
   `runtime_safety_checks` avoids deep-copying large immutable/read-only models during inference and grid evaluation
   while still isolating nested non-tpcp `set_params` targets and keeping full deep cloning for optimization.
+  (https://github.com/mad-lab-fau/tpcp/pull/177)
 
 ### Breaking
 
@@ -29,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Pipeline.safe_run`) and whether `reset()` deep-clones (`True`, default) or shallow-copies (`False`). Explicit
   `clone()` calls and optimization checks remain unaffected. Update callers from `action_safety_checks=` to
   `runtime_safety_checks=`.
+  (https://github.com/mad-lab-fau/tpcp/pull/177)
 
 ## [3.6.0] - 2026-12-07
 
