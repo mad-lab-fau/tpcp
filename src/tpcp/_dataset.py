@@ -83,17 +83,17 @@ def _get_col_lists_if_no_na(
     for s in series_list:
         dtype = s.dtype
         if isinstance(dtype, np.dtype) and dtype.kind in ("i", "u", "b", "U", "S"):
-            col_lists.append(s.to_numpy().tolist())
+            col_lists.append(s.tolist())
             continue
         if isinstance(dtype, pd.StringDtype):
-            lst = s.to_numpy().tolist()
+            lst = s.tolist()
             if all(type(v) is str for v in lst):
                 col_lists.append(lst)
                 continue
             return None
         if s.isna().any():
             return None
-        col_lists.append(s.to_numpy().tolist())
+        col_lists.append(s.tolist())
     return col_lists
 
 
@@ -334,7 +334,7 @@ class _Dataset(BaseTpcpObject, Generic[GroupLabelT]):
         """Get all datapoint labels of the dataset (i.e. a list of the rows of the index as named tuples)."""
         index = self.index
         group_label_type, label_fields, _ = _get_group_label_meta(type(self))
-        col_lists = [s.to_numpy().tolist() for _, s in index.items()]
+        col_lists = [s.tolist() for _, s in index.items()]
         if label_fields:
             return list(map(group_label_type, *col_lists))
         nt_cls = _get_group_label_namedtuple_cls(type(self).__name__ + "GroupLabel", tuple(index.columns))
@@ -655,7 +655,7 @@ class _Dataset(BaseTpcpObject, Generic[GroupLabelT]):
             s = index[c]
             dtype = s.dtype
             if isinstance(dtype, pd.StringDtype):
-                vals = s.to_numpy().tolist()
+                vals = s.tolist()
                 first = vals[0]
                 if type(first) is str:
                     if not all(type(v) is str and v == first for v in vals):
@@ -664,7 +664,7 @@ class _Dataset(BaseTpcpObject, Generic[GroupLabelT]):
                 return len(index[cols].drop_duplicates()) == 1
             if s.isna().any():
                 return len(index[cols].drop_duplicates()) == 1
-            vals = s.to_numpy().tolist()
+            vals = s.tolist()
             first = vals[0]
             if not all(v == first for v in vals):
                 return False
