@@ -153,6 +153,9 @@ This means they are deleted when cloning or resetting the pipeline.
 Use :meth:`~tpcp.BaseTpcpObject.reset` whenever you only need a **fresh instance for inference or action execution**
 (for example, calling ``self.algorithm.reset().detect(...)`` inside ``Pipeline.run``, or scoring across datapoints in
 :class:`~tpcp.validate.Scorer`, :func:`~tpcp.validate.validate`, and :class:`~tpcp.optimize.GridSearch`).
+Preferring ``reset()`` over ``clone()`` in inference paths enables massive performance improvements once you are
+confident that your code does not unintentionally modify parameters and disable ``runtime_safety_checks`` — avoiding
+expensive deep copies of large models or arrays on every datapoint.
 ``reset()`` always returns a new instance with all results and stray non-parameter attributes dropped:
 
 - With ``runtime_safety_checks=True`` (the default), ``reset()`` delegates to ``clone()`` and deep-copies all

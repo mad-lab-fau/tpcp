@@ -28,7 +28,7 @@ from tpcp._algorithm_utils import (
     _check_safe_optimize,
     _split_returns,
 )
-from tpcp._base import NOTHING, _get_annotated_fields_of_type, _reset_for_inference, _shallow_clone
+from tpcp._base import NOTHING, _get_annotated_fields_of_type, _reset_for_inference
 from tpcp._config import _runtime_safety_checks
 from tpcp._dataset import DatasetT
 from tpcp._optimize import BaseOptimize
@@ -41,7 +41,7 @@ from tpcp._utils._general import (
     _prefix_para_dict,
     _split_hyper_and_pure_parameters,
 )
-from tpcp._utils._score import _isolate_non_tpcp_nested_targets, _optimize_and_score, _score
+from tpcp._utils._score import _has_non_tpcp_nested_targets, _optimize_and_score, _score
 from tpcp.exceptions import PotentialUserErrorWarning
 from tpcp.misc import iter_with_warning_error_context
 from tpcp.parallel import Parallel, _has_no_user_parallel_hooks, delayed
@@ -65,14 +65,6 @@ def _get_pure_parameter_names(pipeline, parameters: list[dict]) -> list[str]:
         for name in pure_parameters
         if name in explicit_pure or not any(name.startswith(f"{key}__") for key in grid_keys)
     ]
-
-
-def _clone_pipeline_with_best_params(pipeline: PipelineT, best_params: dict[str, Any]) -> PipelineT:
-    """Apply winning grid params to a fresh pipeline clone without mutating grid-supplied estimators."""
-    params_copy = {k: _shallow_clone(v, safe=False) for k, v in best_params.items()}
-    best_pipeline = pipeline.clone()
-    _isolate_non_tpcp_nested_targets(best_pipeline, params_copy, clone_existing_children=False)
-    return best_pipeline.set_params(**params_copy).clone()
 
 
 class DummyOptimize(BaseOptimize[PipelineT, DatasetT]):
@@ -449,8 +441,13 @@ class GridSearch(BaseOptimize[PipelineT, DatasetT], Generic[PipelineT, DatasetT]
                 with make_context("parameter_candidate", {"parameters": paras}):
                     token = _runtime_safety_checks.set(_runtime_safety_checks.get())
                     try:
+                        pipeline_copy = (
+                            self.pipeline.clone()
+                            if _has_non_tpcp_nested_targets(self.pipeline, paras)
+                            else _reset_for_inference(self.pipeline)
+                        )
                         res = _score(
-                            _reset_for_inference(self.pipeline),
+                            pipeline_copy,
                             dataset,
                             scoring,
                             paras,
@@ -467,8 +464,13 @@ class GridSearch(BaseOptimize[PipelineT, DatasetT], Generic[PipelineT, DatasetT]
                 for make_context, paras in iter_with_warning_error_context(self.parameter_grid):
                     with make_context("parameter_candidate", {"parameters": paras}):
                         # delayed snapshots the active context; yield only after it has closed.
+                        pipeline_copy = (
+                            self.pipeline.clone()
+                            if _has_non_tpcp_nested_targets(self.pipeline, paras)
+                            else _reset_for_inference(self.pipeline)
+                        )
                         task = delayed(_score)(
-                            _reset_for_inference(self.pipeline),
+                            pipeline_copy,
                             dataset,
                             scoring,
                             paras,
@@ -509,7 +511,8 @@ class GridSearch(BaseOptimize[PipelineT, DatasetT], Generic[PipelineT, DatasetT]
                 rank_prefix="rank__agg__",
                 score_prefix="agg__",
             )
-            self.optimized_pipeline_ = _clone_pipeline_with_best_params(self.pipeline, self.best_params_)
+            # We clone twice, in case one of the params was itself an algorithm.
+            self.optimized_pipeline_ = self.pipeline.clone().set_params(**self.best_params_).clone()
 
         self.gs_results_ = results
 
@@ -918,8 +921,9 @@ class GridSearchCV(
                 rank_prefix="rank__test__agg__",
                 score_prefix="mean__test__agg__",
             )
+            # We clone twice, in case one of the params was itself an algorithm.
             best_optimizer = Optimize(
-                _clone_pipeline_with_best_params(self.pipeline, self.best_params_),
+                self.pipeline.clone().set_params(**self.best_params_).clone(),
                 train_dataset_transform=self.train_dataset_transform,
                 safe_optimize=self.safe_optimize,
                 optimize_with_info=self.optimize_with_info,

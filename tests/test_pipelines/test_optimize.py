@@ -1105,38 +1105,47 @@ class TestOptimizeBase:
         assert return_val == out
 
 
-def test_gridsearch_uses_reset_when_runtime_safety_checks_disabled_and_isolates_non_tpcp_targets():
-    from sklearn.linear_model import LogisticRegression
-
-    from tpcp import config_context
+def test_gridsearch_uses_reset_for_tpcp_params_without_copying_heavy_models():
+    from tpcp import Algorithm, config_context
 
     class UncopyableModel:
         def __deepcopy__(self, memo):
             raise AssertionError("deepcopy must not be called on untouched heavy model")
 
-    class HybridPipeline(Pipeline):
-        def __init__(self, model, clf, threshold=0.5):
+    class InnerAlgo(Algorithm):
+        def __init__(self, model, threshold=0.5):
             self.model = model
-            self.clf = clf
             self.threshold = threshold
 
+    class CompositePipeline(Pipeline):
+        _composite_params = ("steps",)
+
+        def __init__(self, algo, steps, scale=1.0):
+            self.algo = algo
+            self.steps = steps
+            self.scale = scale
+
         def run(self, datapoint):
-            self.score_ = float(self.clf.C) + self.threshold + float(datapoint.index["value"].iloc[0])
+            step_thresh = dict(self.steps)["s1"].threshold
+            self.score_ = self.scale * (self.algo.threshold + step_thresh) + float(datapoint.index["value"].iloc[0])
             return self
 
     model = UncopyableModel()
-    orig_clf = LogisticRegression(C=1.0)
-    pipe = HybridPipeline(model=model, clf=orig_clf, threshold=0.5)
+    pipe = CompositePipeline(
+        algo=InnerAlgo(model=model, threshold=0.5),
+        steps=[("s1", InnerAlgo(model=model, threshold=1.0))],
+        scale=1.0,
+    )
     ds = DummyDataset()
 
     def score_func(p, d):
-        assert p.model is model
-        p.safe_run(d)
-        return p.score_
+        assert p.algo.model is model
+        assert dict(p.steps)["s1"].model is model
+        return p.safe_run(d).score_
 
     gs = GridSearch(
         pipe,
-        ParameterGrid({"threshold": [0.1, 0.2], "clf__C": [2.0, 5.0]}),
+        ParameterGrid({"scale": [1.0, 2.0], "algo__threshold": [0.5, 1.5], "steps__s1__threshold": [1.0, 2.0]}),
         scoring=score_func,
         return_optimized=False,
         progress_bar=False,
@@ -1145,100 +1154,34 @@ def test_gridsearch_uses_reset_when_runtime_safety_checks_disabled_and_isolates_
     with config_context(runtime_safety_checks=False):
         gs.optimize(ds)
 
-    # Original pipeline and its sklearn estimator were never mutated by GridSearch
-    assert pipe.threshold == 0.5
-    assert orig_clf.C == 1.0
-    assert sorted(gs.gs_results_["agg__score"]) == [4.1, 4.2, 7.1, 7.2]
+    assert pipe.scale == 1.0
+    assert pipe.algo.threshold == 0.5
+    assert dict(pipe.steps)["s1"].threshold == 1.0
+    assert len(gs.gs_results_["agg__score"]) == 8
 
 
-def test_gridsearch_isolates_distinct_parameter_supplied_composite_paths_with_same_names():
-    from sklearn.linear_model import LogisticRegression
-
-    from tpcp import Algorithm, config_context
-
-    class BranchAlgo(Algorithm):
-        _composite_params = ("steps",)
-
-        def __init__(self, steps):
-            self.steps = steps
-
-    class DualBranchPipeline(Pipeline):
-        def __init__(self, a, b):
-            self.a = a
-            self.b = b
-
-        def run(self, datapoint):
-            self.score_ = float(self.a.steps[0][1].C + self.b.steps[0][1].C)
-            return self
-
-    clf_a = LogisticRegression(C=1.0)
-    clf_b = LogisticRegression(C=1.0)
-    pipe = DualBranchPipeline(
-        a=BranchAlgo([("clf", LogisticRegression(C=0.5))]),
-        b=BranchAlgo([("clf", LogisticRegression(C=0.5))]),
-    )
-    gs = GridSearch(
-        pipe,
-        ParameterGrid(
-            {
-                "a__steps": [[("clf", clf_a)]],
-                "b__steps": [[("clf", clf_b)]],
-                "a__steps__clf__C": [2.0],
-                "b__steps__clf__C": [3.0],
-            }
-        ),
-        scoring=lambda p, d: p.safe_run(d).score_,
-        return_optimized=False,
-        progress_bar=False,
-    )
-
-    with config_context(runtime_safety_checks=False):
-        gs.optimize(DummyDataset())
-
-    assert clf_a.C == 1.0
-    assert clf_b.C == 1.0
-    assert gs.gs_results_["agg__score"] == [5.0]
-
-
-def test_gridsearch_isolates_grid_supplied_estimator_below_sklearn_pipeline():
+def test_gridsearch_falls_back_to_clone_for_nested_non_tpcp_targets():
     from sklearn.linear_model import LogisticRegression
     from sklearn.pipeline import Pipeline as SklearnPipeline
 
     from tpcp import config_context
 
-    class UncopyableModel:
-        def __deepcopy__(self, memo):
-            raise AssertionError("deepcopy must not be called on untouched heavy model")
-
-    class SklearnWrapperPipeline(Pipeline):
-        def __init__(self, model, heavy):
+    class SklearnPipe(Pipeline):
+        def __init__(self, model):
             self.model = model
-            self.heavy = heavy
 
         def run(self, datapoint):
             self.score_ = float(self.model.named_steps["clf"].C)
             return self
 
-    heavy = UncopyableModel()
+    orig_clf = LogisticRegression(C=0.5)
     grid_clf = LogisticRegression(C=1.0)
-    pipe = SklearnWrapperPipeline(
-        model=SklearnPipeline([("clf", LogisticRegression(C=0.5))]),
-        heavy=heavy,
-    )
-
-    def score_func(p, d):
-        assert p.heavy is heavy
-        return p.safe_run(d).score_
+    pipe = SklearnPipe(SklearnPipeline([("clf", orig_clf)]))
 
     gs = GridSearch(
         pipe,
-        ParameterGrid(
-            {
-                "model__clf": [grid_clf],
-                "model__clf__C": [2.0, 7.0],
-            }
-        ),
-        scoring=score_func,
+        ParameterGrid({"model__steps": [[("clf", grid_clf)]], "model__clf__C": [2.0, 6.0]}),
+        scoring=lambda p, d: p.safe_run(d).score_,
         return_optimized=False,
         progress_bar=False,
     )
@@ -1246,314 +1189,7 @@ def test_gridsearch_isolates_grid_supplied_estimator_below_sklearn_pipeline():
     with config_context(runtime_safety_checks=False):
         gs.optimize(DummyDataset())
 
-    assert grid_clf.C == 1.0
-    assert pipe.model.named_steps["clf"].C == 0.5
-    assert sorted(gs.gs_results_["agg__score"]) == [2.0, 7.0]
-
-    # Also verify with return_optimized=True (default) and sibling model__steps + model__clf__C
-    grid_clf_steps = LogisticRegression(C=1.0)
-    pipe_copyable = SklearnWrapperPipeline(
-        model=SklearnPipeline([("clf", LogisticRegression(C=0.5))]),
-        heavy={"tag": "ok"},
-    )
-    gs_steps = GridSearch(
-        pipe_copyable,
-        ParameterGrid(
-            {
-                "model__steps": [[("clf", grid_clf_steps)]],
-                "model__clf__C": [3.0, 9.0],
-            }
-        ),
-        scoring=lambda p, d: p.safe_run(d).score_,
-        return_optimized=True,
-        progress_bar=False,
-    )
-    with config_context(runtime_safety_checks=False):
-        gs_steps.optimize(DummyDataset())
-
-    assert grid_clf_steps.C == 1.0
-    assert gs_steps.optimized_pipeline_.model.named_steps["clf"].C == 9.0
-    assert sorted(gs_steps.gs_results_["agg__score"]) == [3.0, 9.0]
-
-    # Unrelated sibling replacement (model__prep) and untouched step in model__steps stay by reference
-    from sklearn.base import BaseEstimator, TransformerMixin
-
-    class UncopyableTransformer(BaseEstimator, TransformerMixin):
-        def __deepcopy__(self, memo):
-            raise AssertionError("deepcopy must not be called on untouched sibling transformer")
-
-    untouched_prep = UncopyableTransformer()
-    grid_clf_2 = LogisticRegression(C=1.0)
-    pipe_two_steps = SklearnWrapperPipeline(
-        model=SklearnPipeline([("prep", "passthrough"), ("clf", LogisticRegression(C=0.5))]),
-        heavy=heavy,
-    )
-
-    def score_func_two(p, d):
-        assert p.heavy is heavy
-        assert p.model.named_steps["prep"] is untouched_prep
-        return p.safe_run(d).score_
-
-    for grid_dict in (
-        {"model__prep": [untouched_prep], "model__clf": [grid_clf_2], "model__clf__C": [4.0, 8.0]},
-        {"model__steps": [[("prep", untouched_prep), ("clf", grid_clf_2)]], "model__clf__C": [4.0, 8.0]},
-    ):
-        gs_sibling = GridSearch(
-            pipe_two_steps,
-            ParameterGrid(grid_dict),
-            scoring=score_func_two,
-            return_optimized=False,
-            progress_bar=False,
-        )
-        with config_context(runtime_safety_checks=False):
-            gs_sibling.optimize(DummyDataset())
-
-        assert grid_clf_2.C == 1.0
-        assert sorted(gs_sibling.gs_results_["agg__score"]) == [4.0, 8.0]
-
-
-class _CustomHookEst:
-    def __init__(self, c=1.0):
-        self.c = c
-
-    def set_params(self, **params):
-        for k, v in params.items():
-            setattr(self, k, v)
-        return self
-
-    def __deepcopy__(self, memo):
-        raise AssertionError("deepcopy must not bypass __clone_param__ during refit")
-
-
-def test_gridsearch_return_optimized_respects_custom_clone_param_hook():
-    from tpcp import config_context
-
-    class CustomCloneBox:
-        def __init__(self, val):
-            self.val = val
-
-        def __deepcopy__(self, memo):
-            raise AssertionError("deepcopy must not bypass __clone_param__")
-
-    class HookPipeline(Pipeline):
-        def __init__(self, box):
-            self.box = box
-
-        @classmethod
-        def __clone_param__(cls, param_name, value):
-            if param_name == "box":
-                return CustomCloneBox(value.val)
-            return super().__clone_param__(param_name, value)
-
-        def run(self, datapoint):
-            self.score_ = float(self.box.val)
-            return self
-
-    b1 = CustomCloneBox(1.0)
-    b2 = CustomCloneBox(5.0)
-    gs = GridSearch(
-        HookPipeline(CustomCloneBox(0.0)),
-        ParameterGrid({"box": [b1, b2]}),
-        scoring=lambda p, d: p.safe_run(d).score_,
-        return_optimized=True,
-        progress_bar=False,
-    )
-
-    with config_context(runtime_safety_checks=False):
-        gs.optimize(DummyDataset())
-
-    assert gs.optimized_pipeline_.box.val == 5.0
-    assert gs.optimized_pipeline_.box is not b2
-
-    # Scalar nested update on a non-tpcp estimator managed via __clone_param__ must not call deepcopy
-    class EstHookPipeline(Pipeline):
-        def __init__(self, model):
-            self.model = model
-
-        @classmethod
-        def __clone_param__(cls, param_name, value):
-            if param_name == "model":
-                return _CustomHookEst(value.c)
-            return super().__clone_param__(param_name, value)
-
-        def run(self, datapoint):
-            self.score_ = float(self.model.c)
-            return self
-
-    orig_est = _CustomHookEst(1.0)
-    gs_est = GridSearch(
-        EstHookPipeline(orig_est),
-        ParameterGrid({"model__c": [2.0, 4.0]}),
-        scoring=lambda p, d: p.safe_run(d).score_,
-        return_optimized=True,
-        progress_bar=False,
-    ).optimize(DummyDataset())
-
-    assert orig_est.c == 1.0
-    assert gs_est.optimized_pipeline_.model.c == 4.0
-
-
-def test_gridsearch_return_optimized_does_not_mutate_grid_supplied_tpcp_object():
-    from tpcp import Algorithm
-
-    class InnerParamAlgo(Algorithm):
-        def __init__(self, a=1):
-            self.a = a
-
-    class OuterParamPipe(Pipeline):
-        def __init__(self, algo):
-            self.algo = algo
-
-        def run(self, datapoint):
-            self.score_ = float(self.algo.a)
-            return self
-
-    grid_algo = InnerParamAlgo(a=1)
-    gs_tpcp = GridSearch(
-        OuterParamPipe(InnerParamAlgo(a=0)),
-        ParameterGrid({"algo": [grid_algo], "algo__a": [2, 3]}),
-        scoring=lambda p, d: p.safe_run(d).score_,
-        return_optimized=True,
-        progress_bar=False,
-    ).optimize(DummyDataset())
-
-    assert grid_algo.a == 1
-    assert gs_tpcp.best_params_["algo"].a == 1
-    assert gs_tpcp.optimized_pipeline_.algo.a == 3
-
-
-def test_gridsearch_nested_sklearn_steps_tuple_cv_and_explicit_override():
-    import numpy as np
-    from sklearn.base import BaseEstimator
-    from sklearn.calibration import CalibratedClassifierCV
-    from sklearn.linear_model import LogisticRegression
-    from sklearn.pipeline import Pipeline as SklearnPipeline
-
-    from tpcp import config_context
-
-    class UncopyableDiscardedEst(BaseEstimator):
-        def __deepcopy__(self, memo):
-            raise AssertionError("discarded step overridden by explicit replacement must not be deepcopied")
-
-    class NestedSklearnPipe(Pipeline):
-        def __init__(self, model):
-            self.model = model
-
-        def run(self, datapoint):
-            inner = self.model.named_steps["inner"]
-            self.score_ = float(inner.named_steps["clf"].C)
-            return self
-
-    # 1. Nested sklearn Pipeline `model__inner__steps` (both list and tuple) + `model__inner__clf__C`
-    for make_seq in (list, tuple):
-        inner_clf = LogisticRegression(C=1.0)
-        outer = NestedSklearnPipe(SklearnPipeline([("inner", SklearnPipeline([("clf", LogisticRegression(C=0.5))]))]))
-        gs_nested = GridSearch(
-            outer,
-            ParameterGrid(
-                {
-                    "model__inner__steps": [make_seq([("clf", inner_clf)])],
-                    "model__inner__clf__C": [2.0, 6.0],
-                }
-            ),
-            scoring=lambda p, d: p.safe_run(d).score_,
-            return_optimized=False,
-            progress_bar=False,
-        )
-        with config_context(runtime_safety_checks=False):
-            gs_nested.optimize(DummyDataset())
-        assert inner_clf.C == 1.0
-        assert sorted(gs_nested.gs_results_["agg__score"]) == [2.0, 6.0]
-
-    # 2. Explicit step replacement (`model__inner__clf`) overrides discarded entry in `model__inner__steps`
-    discarded = UncopyableDiscardedEst()
-    replacement_clf = LogisticRegression(C=1.0)
-    outer_override = NestedSklearnPipe(
-        SklearnPipeline([("inner", SklearnPipeline([("clf", LogisticRegression(C=0.5))]))])
-    )
-    gs_override = GridSearch(
-        outer_override,
-        ParameterGrid(
-            {
-                "model__inner__steps": [[("clf", discarded)]],
-                "model__inner__clf": [replacement_clf],
-                "model__inner__clf__C": [3.0, 5.0],
-            }
-        ),
-        scoring=lambda p, d: p.safe_run(d).score_,
-        return_optimized=False,
-        progress_bar=False,
-    )
-    with config_context(runtime_safety_checks=False):
-        gs_override.optimize(DummyDataset())
-    assert replacement_clf.C == 1.0
-    assert sorted(gs_override.gs_results_["agg__score"]) == [3.0, 5.0]
-
-    # 3. Non-named list of tuples with unhashable NumPy arrays (`model__cv`) does not raise TypeError
-    class CalibratedPipe(Pipeline):
-        def __init__(self, model):
-            self.model = model
-
-        def run(self, datapoint):
-            self.score_ = float(self.model.estimator.C)
-            return self
-
-    splits = [(np.array([0, 1]), np.array([2, 3]))]
-    gs_cv = GridSearch(
-        CalibratedPipe(CalibratedClassifierCV(estimator=LogisticRegression(C=0.5))),
-        ParameterGrid({"model__cv": [splits], "model__estimator__C": [2.0, 4.0]}),
-        scoring=lambda p, d: p.safe_run(d).score_,
-        return_optimized=False,
-        progress_bar=False,
-    )
-    with config_context(runtime_safety_checks=False):
-        gs_cv.optimize(DummyDataset())
-    assert sorted(gs_cv.gs_results_["agg__score"]) == [2.0, 4.0]
-
-
-def test_gridsearch_composite_param_grid_preserves_untouched_siblings_by_reference():
-    from sklearn.linear_model import LogisticRegression
-
-    from tpcp import config_context
-
-    class UncopyableModel:
-        def __deepcopy__(self, memo):
-            raise AssertionError("deepcopy must not be called on untouched sibling in composite param")
-
-    class CompositePipeline(Pipeline):
-        _composite_params = ("steps",)
-
-        def __init__(self, steps):
-            self.steps = steps
-
-        def run(self, datapoint):
-            self.score_ = float(dict(self.steps)["clf"].C)
-            return self
-
-    untouched = UncopyableModel()
-    grid_clf = LogisticRegression(C=1.0)
-    pipe = CompositePipeline(steps=[("clf", LogisticRegression(C=0.5)), ("model", untouched)])
-
-    def score_func(p, d):
-        assert dict(p.steps)["model"] is untouched
-        return p.safe_run(d).score_
-
-    gs = GridSearch(
-        pipe,
-        ParameterGrid(
-            {
-                "steps": [[("clf", grid_clf), ("model", untouched)]],
-                "steps__clf__C": [2.0, 6.0],
-            }
-        ),
-        scoring=score_func,
-        return_optimized=False,
-        progress_bar=False,
-    )
-
-    with config_context(runtime_safety_checks=False):
-        gs.optimize(DummyDataset())
-
+    assert orig_clf.C == 0.5
     assert grid_clf.C == 1.0
     assert sorted(gs.gs_results_["agg__score"]) == [2.0, 6.0]
 

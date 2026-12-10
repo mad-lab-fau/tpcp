@@ -85,6 +85,10 @@ except ValueError as error:
 # ---------------------------------
 # When running an algorithm or nested algorithm repeatedly for inference, use
 # :meth:`~tpcp.BaseTpcpObject.reset` instead of :meth:`~tpcp.BaseTpcpObject.clone`.
+# Using ``reset()`` in inference paths enables massive performance improvements
+# when you are confident that your code does not unintentionally modify
+# parameters and disable ``runtime_safety_checks``, because large parameters
+# (such as trained models or arrays) are no longer deep-copied on every run.
 # ``reset()`` always returns a fresh instance with all results and stray
 # non-parameter attributes removed.
 #
