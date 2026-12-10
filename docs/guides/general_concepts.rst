@@ -190,6 +190,42 @@ If a parameter is a list or a tuple of other values, we will iterate through the
     Hence, we need to copy it over to the new algorithm instance.
 
 
+Runtime Safety Checks and Performance
+-------------------------------------
+.. _runtime_safety_checks:
+
+By default, ``tpcp`` runs with ``runtime_safety_checks=True``.
+This protects you against accidental parameter mutations, missing results, and state leaks during inference by:
+
+- Running runtime checks in :func:`~tpcp.make_action_safe` and :meth:`~tpcp.Pipeline.safe_run` (hashing parameters
+  before and after each action, checking return types and result attributes, and warning on unregistered actions).
+- Making :meth:`~tpcp.BaseTpcpObject.reset` (used in :class:`~tpcp.validate.Scorer`, :func:`~tpcp.validate.validate`,
+  :class:`~tpcp.optimize.GridSearch`, and nested ``Pipeline.run`` calls) perform a full deep ``clone()``.
+
+.. tip::
+    **Recommended workflow for performance-critical runs:** Keep ``runtime_safety_checks=True`` (the default) during
+    development, unit tests, and initial smoke tests on a small subset of your data. Once you are confident that your
+    algorithms and pipelines do not unintentionally modify parameters, disable runtime safety checks for large-scale or
+    performance-critical runs (such as full cross-validation, grid search, or deep-learning inference):
+
+    .. code-block:: python
+
+        from tpcp import config_context, set_config
+
+        # Scoped to a single evaluation or script block:
+        with config_context(runtime_safety_checks=False):
+            results = cross_validate(...)
+
+        # Or set persistently for the current execution context:
+        set_config(runtime_safety_checks=False)
+
+    Disabling ``runtime_safety_checks`` skips per-action hashing and switches :meth:`~tpcp.BaseTpcpObject.reset` to
+    fast shallow copying, which avoids deep-copying large models or arrays on every datapoint and can yield massive
+    speedups. Explicit :meth:`~tpcp.BaseTpcpObject.clone` calls and optimization checks
+    (:func:`~tpcp.make_optimize_safe`, ``Optimize(safe_optimize=True)``) remain active.
+    See :ref:`action_safety` for a full walkthrough, including propagation to parallel workers.
+
+
 Mutable Defaults
 ----------------
 .. _mutable_defaults:

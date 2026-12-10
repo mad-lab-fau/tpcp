@@ -247,6 +247,13 @@ def test_warning_error_context_example():
     import examples.recipies._07_warning_error_context  # noqa: F401
 
 
+def test_action_safety_example():
+    from tpcp import config_context
+
+    with config_context(runtime_safety_checks=True):
+        import examples.recipies._09_action_safety  # noqa: F401
+
+
 def test_complex_clinical_evaluation():
     """Compare paired outer home tests and participant-isolated inner folds."""
     from examples.validation._08_complex_clinical_evaluation import cv_results, dataset, holdout_results, searches

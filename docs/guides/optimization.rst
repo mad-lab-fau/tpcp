@@ -83,6 +83,13 @@ Have a look at the documentation there to understand which checks are performed.
 
 To see these parameter annotations in action, check out this :ref:`example <optimize_pipelines>`.
 
+.. tip::
+    For performance-critical parameter searches (such as :class:`~tpcp.optimize.GridSearch` or
+    :class:`~tpcp.optimize.GridSearchCV`), keep ``runtime_safety_checks=True`` during smoke tests and disable it via
+    ``tpcp.config_context(runtime_safety_checks=False)`` for the full run once you are confident your inference code
+    does not mutate parameters. Optimization safety checks (``make_optimize_safe`` / ``Optimize(safe_optimize=True)``)
+    remain active. See :ref:`runtime_safety_checks`.
+
 .. note:: One special case of parameter annotations is the `tpcp.PureParameter`.
           It can be used to annotate a parameter that does **not** influence the `self_optimize` method of a pipeline.
           I.e. it is only used and relevant for the action method.
