@@ -336,6 +336,8 @@ def _isolate_composite_child(
     parameters: dict[str, Any],
     cloned_targets: set[tuple[int, str] | tuple[int, str, str]],
     cloned_param_keys: set[str],
+    *,
+    clone_existing_children: bool,
 ) -> Any:
     """Resolve and isolate one step through a ``_composite_params`` field; returns next TPCP object or ``_MISSING``."""
     if item_prefix in parameters:
@@ -348,17 +350,20 @@ def _isolate_composite_child(
     comp_seq = parameters[cur_prefix] if from_params else getattr(obj, seg, _MISSING)
     if comp_seq is _MISSING or comp_seq is None:
         return _MISSING
-    found = _MISSING
-    found_pos = -1
-    for pos, entry in enumerate(comp_seq):
-        if isinstance(entry, tuple) and len(entry) == 2 and entry[0] == item_name:
-            found = entry[1]
-            found_pos = pos
-            break
+    found_pos, found = next(
+        (
+            (pos, entry[1])
+            for pos, entry in enumerate(comp_seq)
+            if isinstance(entry, tuple) and len(entry) == 2 and entry[0] == item_name
+        ),
+        (-1, _MISSING),
+    )
     if found is _MISSING:
         return _MISSING
     if isinstance(found, BaseTpcpObject):
         return found
+    if not (from_params or clone_existing_children):
+        return _MISSING
     target_id = (id(parameters) if from_params else id(obj), cur_prefix if from_params else seg, item_name)
     if target_id not in cloned_targets:
         new_seq = list(comp_seq)
@@ -371,14 +376,30 @@ def _isolate_composite_child(
     return _MISSING
 
 
-def _clone_targeted_named_steps(val: list[Any], targeted_names: set[str]) -> list[Any] | None:
-    new_list = None
+_SKLEARN_NAMED_COLLECTION_ATTRS = frozenset({"steps", "estimators", "transformers"})
+
+
+def _clone_targeted_named_steps(
+    val: list[Any] | tuple[Any, ...],
+    targeted_names: set[str],
+    owner_prefix: str,
+    parameters: dict[str, Any],
+) -> list[Any] | tuple[Any, ...] | None:
+    new_items: list[Any] | None = None
     for idx, entry in enumerate(val):
-        if isinstance(entry, tuple) and len(entry) >= 2 and entry[0] in targeted_names:
-            if new_list is None:
-                new_list = list(val)
-            new_list[idx] = (entry[0], clone(entry[1], safe=False), *entry[2:])
-    return new_list
+        if (
+            isinstance(entry, tuple)
+            and len(entry) >= 2
+            and isinstance(entry[0], str)
+            and entry[0] in targeted_names
+            and f"{owner_prefix}{entry[0]}" not in parameters
+        ):
+            if new_items is None:
+                new_items = list(val)
+            new_items[idx] = (entry[0], clone(entry[1], safe=False), *entry[2:])
+    if new_items is None:
+        return None
+    return tuple(new_items) if type(val) is tuple else new_items
 
 
 def _isolate_non_tpcp_subtree_params(
@@ -390,7 +411,6 @@ def _isolate_non_tpcp_subtree_params(
     nested_sub_keys = [k for k in sub_keys if "__" in k[len(sub_prefix) :]]
     if not nested_sub_keys:
         return
-    targeted_names = {k[len(sub_prefix) :].split("__", 1)[0] for k in nested_sub_keys}
     for key in sub_keys:
         if key in cloned_param_keys or type(parameters[key]) in _IMMUTABLE_ATOMIC_TYPES:
             continue
@@ -398,9 +418,21 @@ def _isolate_non_tpcp_subtree_params(
         if any(other.startswith(f"{key}__") for other in nested_sub_keys):
             parameters[key] = clone(val, safe=False)
             cloned_param_keys.add(key)
-        elif isinstance(val, list) and (new_list := _clone_targeted_named_steps(val, targeted_names)) is not None:
-            parameters[key] = new_list
-            cloned_param_keys.add(key)
+        elif isinstance(val, (list, tuple)):
+            owner_part, _, leaf_name = key.rpartition("__")
+            if leaf_name not in _SKLEARN_NAMED_COLLECTION_ATTRS:
+                continue
+            owner_prefix = f"{owner_part}__" if owner_part else ""
+            targeted_names = {
+                other[len(owner_prefix) :].split("__", 1)[0]
+                for other in nested_sub_keys
+                if other.startswith(owner_prefix) and "__" in other[len(owner_prefix) :]
+            }
+            if targeted_names:
+                new_seq = _clone_targeted_named_steps(val, targeted_names, owner_prefix, parameters)
+                if new_seq is not None:
+                    parameters[key] = new_seq
+                    cloned_param_keys.add(key)
 
 
 def _isolate_regular_child(
@@ -410,6 +442,8 @@ def _isolate_regular_child(
     parameters: dict[str, Any],
     cloned_targets: set[tuple[int, str] | tuple[int, str, str]],
     cloned_param_keys: set[str],
+    *,
+    clone_existing_children: bool,
 ) -> Any:
     """Resolve and isolate one step through a regular attribute; returns next TPCP object or ``_MISSING``."""
     if cur_prefix in parameters:
@@ -427,15 +461,21 @@ def _isolate_regular_child(
         return _MISSING
     if isinstance(child, BaseTpcpObject):
         return child
-    target_id = (id(obj), seg)
-    if target_id not in cloned_targets:
-        setattr(obj, seg, clone(child, safe=False))
-        cloned_targets.add(target_id)
+    if clone_existing_children:
+        target_id = (id(obj), seg)
+        if target_id not in cloned_targets:
+            setattr(obj, seg, clone(child, safe=False))
+            cloned_targets.add(target_id)
     _isolate_non_tpcp_subtree_params(cur_prefix, parameters, cloned_param_keys)
     return _MISSING
 
 
-def _isolate_non_tpcp_nested_targets(pipeline: BaseTpcpObject, parameters: dict[str, Any]) -> None:
+def _isolate_non_tpcp_nested_targets(
+    pipeline: BaseTpcpObject,
+    parameters: dict[str, Any],
+    *,
+    clone_existing_children: bool = True,
+) -> None:
     """Clone only non-tpcp child objects targeted by nested ``set_params`` keys (e.g., ``clf__C``)."""
     nested_keys = [k for k in parameters if "__" in k]
     if not nested_keys:
@@ -456,7 +496,15 @@ def _isolate_non_tpcp_nested_targets(pipeline: BaseTpcpObject, parameters: dict[
                 item_name = parts[idx + 1]
                 item_prefix = f"{cur_prefix}__{item_name}"
                 obj = _isolate_composite_child(
-                    obj, seg, item_name, cur_prefix, item_prefix, parameters, cloned_targets, cloned_param_keys
+                    obj,
+                    seg,
+                    item_name,
+                    cur_prefix,
+                    item_prefix,
+                    parameters,
+                    cloned_targets,
+                    cloned_param_keys,
+                    clone_existing_children=clone_existing_children,
                 )
                 if not isinstance(obj, BaseTpcpObject):
                     _isolate_non_tpcp_subtree_params(item_prefix, parameters, cloned_param_keys)
@@ -464,6 +512,14 @@ def _isolate_non_tpcp_nested_targets(pipeline: BaseTpcpObject, parameters: dict[
                 idx += 2
                 continue
 
-            obj = _isolate_regular_child(obj, seg, cur_prefix, parameters, cloned_targets, cloned_param_keys)
+            obj = _isolate_regular_child(
+                obj,
+                seg,
+                cur_prefix,
+                parameters,
+                cloned_targets,
+                cloned_param_keys,
+                clone_existing_children=clone_existing_children,
+            )
             prefix = cur_prefix
             idx += 1

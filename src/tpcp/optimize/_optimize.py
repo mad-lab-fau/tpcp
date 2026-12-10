@@ -71,7 +71,7 @@ def _clone_pipeline_with_best_params(pipeline: PipelineT, best_params: dict[str,
     """Apply winning grid params to a fresh pipeline clone without mutating grid-supplied estimators."""
     params_copy = {k: _shallow_clone(v, safe=False) for k, v in best_params.items()}
     best_pipeline = pipeline.clone()
-    _isolate_non_tpcp_nested_targets(best_pipeline, params_copy)
+    _isolate_non_tpcp_nested_targets(best_pipeline, params_copy, clone_existing_children=False)
     return best_pipeline.set_params(**params_copy).clone()
 
 
