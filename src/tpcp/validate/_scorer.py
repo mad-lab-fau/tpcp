@@ -22,7 +22,7 @@ from tqdm.auto import tqdm
 
 from tpcp import NOTHING
 from tpcp._base import BaseTpcpObject, _Nothing, cf
-from tpcp._config import _action_safety_checks
+from tpcp._config import _runtime_safety_checks
 from tpcp._dataset import Dataset, DatasetT
 from tpcp._hash import custom_hash
 from tpcp._pipeline import PipelineT
@@ -457,11 +457,11 @@ class Scorer(Generic[PipelineT, DatasetT], BaseTpcpObject):
                 dp_iter = enumerate(dataset)
             callback = self.single_score_callback
             for i, d in dp_iter:
-                token = _action_safety_checks.set(_action_safety_checks.get())
+                token = _runtime_safety_checks.set(_runtime_safety_checks.get())
                 try:
                     _, r = per_datapoint(i, d)
                 finally:
-                    _action_safety_checks.reset(token)
+                    _runtime_safety_checks.reset(token)
                 scores.append(r)
                 if callback:
                     with warning_error_context("single_score_callback", {"i": i}):

@@ -710,15 +710,15 @@ class TestWeirdScoringStuff:
         seen_refs: list[weakref.ref] = []
 
         def score_func(pipeline, data_point):
-            assert get_config()["action_safety_checks"] is True
+            assert get_config()["runtime_safety_checks"] is True
             seen_refs.append(weakref.ref(data_point))
-            set_config(action_safety_checks=False)
+            set_config(runtime_safety_checks=False)
             return float(pipeline.get_value(data_point))
 
-        assert get_config()["action_safety_checks"] is True
+        assert get_config()["runtime_safety_checks"] is True
         scorer = Scorer(score_func, n_jobs=1)
         agg_val, _ = scorer(self.DummyPipeline(list(range(5))), DummyDataset())
         assert agg_val == 2.0
-        assert get_config()["action_safety_checks"] is True
+        assert get_config()["runtime_safety_checks"] is True
         # Earlier scored datapoints are released once scoring finishes rather than retained in a list
         assert all(ref() is None for ref in seen_refs)

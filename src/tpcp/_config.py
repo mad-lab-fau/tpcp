@@ -6,7 +6,7 @@ from contextvars import ContextVar
 
 from tpcp.parallel import _register_tpcp_parallel_side_channel
 
-_action_safety_checks: ContextVar[bool] = ContextVar("tpcp_action_safety_checks", default=True)
+_runtime_safety_checks: ContextVar[bool] = ContextVar("tpcp_runtime_safety_checks", default=True)
 
 
 def get_config() -> dict[str, bool]:
@@ -15,37 +15,43 @@ def get_config() -> dict[str, bool]:
     Returns
     -------
     dict
-        Current settings. ``action_safety_checks`` defaults to True.
+        Current settings. ``runtime_safety_checks`` defaults to True.
 
     """
-    return {"action_safety_checks": _action_safety_checks.get()}
+    return {"runtime_safety_checks": _runtime_safety_checks.get()}
 
 
-def set_config(*, action_safety_checks: bool | None = None) -> None:
+def set_config(*, runtime_safety_checks: bool | None = None) -> None:
     """Set runtime configuration for the current execution context.
 
     Parameters
     ----------
-    action_safety_checks
-        If False, disable all checks performed by ``make_action_safe`` and ``Pipeline.safe_run``.
-        This includes parameter mutation, return-type, and result checks.
-        Cloning and optimization checks are unaffected.
+    runtime_safety_checks
+        If False, disable runtime inference safety checks:
+
+        - Skips all checks performed by :func:`~tpcp.make_action_safe` and :meth:`~tpcp.Pipeline.safe_run`
+          (parameter mutation, return-type, and result checks, plus action-registration warnings).
+        - Switches :meth:`~tpcp.BaseTpcpObject.reset` and :func:`~tpcp.reset` from deep cloning to fast shallow
+          copying (stripping results and non-parameter attributes without deep-copying non-tpcp parameter objects).
+
+        Explicit :meth:`~tpcp.BaseTpcpObject.clone` / :func:`~tpcp.clone` calls and optimization checks
+        (:func:`~tpcp.make_optimize_safe`, ``Optimize(safe_optimize=True)``) are unaffected.
         None leaves the current setting unchanged. Use :func:`config_context` for scoped changes.
 
     """
-    if action_safety_checks is not None:
-        _action_safety_checks.set(action_safety_checks)
+    if runtime_safety_checks is not None:
+        _runtime_safety_checks.set(runtime_safety_checks)
 
 
 @contextmanager
-def config_context(*, action_safety_checks: bool | None = None) -> Iterator[None]:
+def config_context(*, runtime_safety_checks: bool | None = None) -> Iterator[None]:
     """Temporarily change runtime settings, restoring them even if the scope raises.
 
     Parameters
     ----------
-    action_safety_checks
-        Override whether action safety checks run. None retains the current setting.
-        See :func:`set_config` for the affected checks.
+    runtime_safety_checks
+        Override whether runtime safety checks and deep cloning on :meth:`~tpcp.BaseTpcpObject.reset` run.
+        None retains the current setting. See :func:`set_config` for the affected behavior.
 
     Notes
     -----
@@ -53,12 +59,12 @@ def config_context(*, action_safety_checks: bool | None = None) -> Iterator[None
     setting. Use TPCP's parallel helpers to propagate settings to worker tasks.
 
     """
-    value = _action_safety_checks.get() if action_safety_checks is None else action_safety_checks
-    token = _action_safety_checks.set(value)
+    value = _runtime_safety_checks.get() if runtime_safety_checks is None else runtime_safety_checks
+    token = _runtime_safety_checks.set(value)
     try:
         yield
     finally:
-        _action_safety_checks.reset(token)
+        _runtime_safety_checks.reset(token)
 
 
 @contextmanager
