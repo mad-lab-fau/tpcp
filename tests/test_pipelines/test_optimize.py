@@ -1352,6 +1352,34 @@ def test_gridsearch_return_optimized_respects_custom_clone_param_hook():
     assert gs.optimized_pipeline_.box.val == 5.0
     assert gs.optimized_pipeline_.box is not b2
 
+    # Grid-supplied TPCP algorithm with nested override in best_params_ must not be mutated
+    from tpcp import Algorithm
+
+    class InnerParamAlgo(Algorithm):
+        def __init__(self, a=1):
+            self.a = a
+
+    class OuterParamPipe(Pipeline):
+        def __init__(self, algo):
+            self.algo = algo
+
+        def run(self, datapoint):
+            self.score_ = float(self.algo.a)
+            return self
+
+    grid_algo = InnerParamAlgo(a=1)
+    gs_tpcp = GridSearch(
+        OuterParamPipe(InnerParamAlgo(a=0)),
+        ParameterGrid({"algo": [grid_algo], "algo__a": [2, 3]}),
+        scoring=lambda p, d: p.safe_run(d).score_,
+        return_optimized=True,
+        progress_bar=False,
+    ).optimize(DummyDataset())
+
+    assert grid_algo.a == 1
+    assert gs_tpcp.best_params_["algo"].a == 1
+    assert gs_tpcp.optimized_pipeline_.algo.a == 3
+
 
 def test_gridsearch_composite_param_grid_preserves_untouched_siblings_by_reference():
     from sklearn.linear_model import LogisticRegression

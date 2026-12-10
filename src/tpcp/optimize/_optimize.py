@@ -28,7 +28,7 @@ from tpcp._algorithm_utils import (
     _check_safe_optimize,
     _split_returns,
 )
-from tpcp._base import NOTHING, _get_annotated_fields_of_type, _reset_for_inference
+from tpcp._base import NOTHING, _get_annotated_fields_of_type, _reset_for_inference, _shallow_clone
 from tpcp._config import _runtime_safety_checks
 from tpcp._dataset import DatasetT
 from tpcp._optimize import BaseOptimize
@@ -69,7 +69,7 @@ def _get_pure_parameter_names(pipeline, parameters: list[dict]) -> list[str]:
 
 def _clone_pipeline_with_best_params(pipeline: PipelineT, best_params: dict[str, Any]) -> PipelineT:
     """Apply winning grid params to a fresh pipeline clone without mutating grid-supplied estimators."""
-    params_copy = dict(best_params)
+    params_copy = {k: _shallow_clone(v, safe=False) for k, v in best_params.items()}
     best_pipeline = pipeline.clone()
     _isolate_non_tpcp_nested_targets(best_pipeline, params_copy)
     return best_pipeline.set_params(**params_copy).clone()
