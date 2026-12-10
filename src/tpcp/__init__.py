@@ -10,7 +10,7 @@ from tpcp._algorithm_utils import (
     make_action_safe,
     make_optimize_safe,
 )
-from tpcp._base import NOTHING, BaseFactory, BaseTpcpObject, CloneFactory, cf, clone, get_param_names
+from tpcp._base import NOTHING, BaseFactory, BaseTpcpObject, CloneFactory, cf, clone, get_param_names, reset
 from tpcp._config import config_context, get_config, set_config
 from tpcp._dataset import Dataset, DatasetWrapperMixin
 from tpcp._parameters import (
@@ -58,5 +58,6 @@ __all__ = [
     "is_action_applied",
     "make_action_safe",
     "make_optimize_safe",
+    "reset",
     "set_config",
 ]

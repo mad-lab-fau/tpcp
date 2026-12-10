@@ -39,6 +39,7 @@ import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator
 
+from tpcp._config import _runtime_safety_checks
 from tpcp._parameters import _ParaTypes
 from tpcp._utils._general import _DEVNULL
 from tpcp.exceptions import (
@@ -694,6 +695,36 @@ class BaseTpcpObject(_BaseTpcpObject):
         """
         return clone(self, safe=True)
 
+    def reset(self) -> Self:
+        """Return a fresh copy of this object with all results and non-parameter attributes removed.
+
+        Use this method whenever you need a clean instance to run an inference or action method
+        (e.g., ``run`` or ``detect``) without leftover results or stray attributes, assuming that
+        parameters will not be modified.
+        Use :meth:`clone` instead whenever parameters will be modified (for example before calling
+        :meth:`set_params` or ``self_optimize``).
+
+        When ``runtime_safety_checks`` is ``True`` (the default), this delegates to :meth:`clone`
+        and deep-copies all parameters for full isolation.
+        When ``runtime_safety_checks`` is ``False`` (via :func:`~tpcp.set_config` or
+        :func:`~tpcp.config_context`), this returns a **shallow copy**: a new instance (with nested
+        :class:`~tpcp.BaseTpcpObject` parameters recursively reset as well) that drops all results
+        and non-parameter attributes while keeping non-tpcp parameter objects (such as fitted
+        models, arrays, or DataFrames) by reference without deep-copying them.
+
+        .. note::
+            This method always returns a new instance and does **not** reset ``self`` in place.
+
+        .. warning::
+            When ``runtime_safety_checks=False``, non-tpcp parameter objects are shared between the
+            original and reset instances. Do not mutate parameters on the returned object, and be
+            cautious with threaded parallelism if a shared parameter object is not thread-safe.
+
+        """
+        if _runtime_safety_checks.get():
+            return self.clone()
+        return _shallow_clone_tpcp_object(self)
+
     def __repr_parameter__(self, name: str, value: Any) -> str:
         """Format a parameter for the __repr__ method.
 
@@ -1116,7 +1147,32 @@ def _clone_non_tpcp(obj: Any) -> Any:  # noqa: PLR0911
         sys.stdout = old_stdout
 
 
-def _clone_tpcp_object(algorithm: BaseTpcpObjectT, overrides: dict[str, Any] | None = None) -> BaseTpcpObjectT:  # noqa: C901, PLR0912
+def _verify_cloned_params(
+    algorithm: BaseTpcpObjectT,
+    new_object: BaseTpcpObjectT,
+    new_object_params: dict[str, Any],
+    *,
+    default_get_params: bool,
+    op_name: str,
+) -> None:
+    if default_get_params:
+        for name, param1 in new_object_params.items():
+            if getattr(new_object, name) is not param1:
+                raise RuntimeError(
+                    f"Cannot {op_name} object {algorithm}, as the constructor either does not set or modifies "
+                    f"parameter {name}"
+                )
+    else:
+        params_set = new_object.get_params(deep=False)
+        for name, param1 in new_object_params.items():
+            if param1 is not params_set[name]:
+                raise RuntimeError(
+                    f"Cannot {op_name} object {algorithm}, as the constructor either does not set or modifies "
+                    f"parameter {name}"
+                )
+
+
+def _clone_tpcp_object(algorithm: BaseTpcpObjectT, overrides: dict[str, Any] | None = None) -> BaseTpcpObjectT:  # noqa: PLR0912
     """Clone a ``BaseTpcpObject`` instance, optionally substituting overrides without cloning replaced values."""
     klass = type(algorithm)
     default_get_params = klass.get_params is BaseTpcpObject.get_params
@@ -1147,23 +1203,13 @@ def _clone_tpcp_object(algorithm: BaseTpcpObjectT, overrides: dict[str, Any] | N
                 new_object_params[name] = klass.__clone_param__(name, param)
 
     new_object = klass(**new_object_params)
-
-    # quick sanity check of the parameters of the clone
-    if default_get_params:
-        for name, param1 in new_object_params.items():
-            if getattr(new_object, name) is not param1:
-                raise RuntimeError(
-                    f"Cannot clone object {algorithm}, as the constructor either does not set or modifies "
-                    f"parameter {name}"
-                )
-    else:
-        params_set = new_object.get_params(deep=False)
-        for name, param1 in new_object_params.items():
-            if param1 is not params_set[name]:
-                raise RuntimeError(
-                    f"Cannot clone object {algorithm}, as the constructor either does not set or modifies "
-                    f"parameter {name}"
-                )
+    _verify_cloned_params(
+        algorithm,
+        new_object,
+        new_object_params,
+        default_get_params=default_get_params,
+        op_name="clone",
+    )
     return new_object
 
 
@@ -1226,6 +1272,136 @@ def clone(algorithm: T, *, safe: bool = False) -> T:  # noqa: C901, PLR0911
             "inherit from `BaseTpcpObject` or `Algorithm` or `Pipeline`."
         )
     return _clone_non_tpcp(algorithm)
+
+
+def _shallow_clone_tpcp_object(algorithm: BaseTpcpObjectT, _active: set[int] | None = None) -> BaseTpcpObjectT:
+    """Create a fresh ``BaseTpcpObject`` shell while keeping non-tpcp leaf parameter objects by reference."""
+    klass = type(algorithm)
+    default_get_params = klass.get_params is BaseTpcpObject.get_params
+    if default_get_params:
+        if not klass.__dict__.get("__tpcp_validated_hidden__", False):
+            _recursive_validate(klass)
+        valid_fields = _get_param_names_tuple(klass)
+        new_object_params: dict[str, Any] = {}
+        for name in valid_fields:
+            val = getattr(algorithm, name)
+            new_object_params[name] = (
+                val if type(val) in _IMMUTABLE_ATOMIC_TYPES else _shallow_clone(val, safe=False, _active=_active)
+            )
+    else:
+        new_object_params = algorithm.get_params(deep=False)
+        for name, param in new_object_params.items():
+            if type(param) not in _IMMUTABLE_ATOMIC_TYPES:
+                new_object_params[name] = _shallow_clone(param, safe=False, _active=_active)
+
+    new_object = klass(**new_object_params)
+    _verify_cloned_params(
+        algorithm,
+        new_object,
+        new_object_params,
+        default_get_params=default_get_params,
+        op_name="reset",
+    )
+    return new_object
+
+
+def _shallow_clone(algorithm: T, *, safe: bool = False, _active: set[int] | None = None) -> T:  # noqa: C901, PLR0911, PLR0912
+    """Recursively recreate ``BaseTpcpObject`` shells without deep-copying non-tpcp leaf objects."""
+    algo_type = type(algorithm)
+    if not safe and algo_type in _IMMUTABLE_ATOMIC_TYPES:
+        return algorithm
+    if algorithm is NOTHING:
+        return algorithm
+
+    if isinstance(algorithm, BaseTpcpObject):
+        obj_id = id(algorithm)
+        if _active is not None and obj_id in _active:
+            return algorithm
+        active = _active if _active is not None else set()
+        active.add(obj_id)
+        try:
+            return _shallow_clone_tpcp_object(algorithm, _active=active)
+        finally:
+            active.discard(obj_id)
+
+    if isinstance(algorithm, (list, tuple, dict, set, frozenset)):
+        obj_id = id(algorithm)
+        if _active is not None and obj_id in _active:
+            return algorithm
+        active = _active if _active is not None else set()
+        active.add(obj_id)
+        try:
+            if isinstance(algorithm, dict):
+                changed = False
+                new_dict: dict[Any, Any] = {}
+                for k, v in algorithm.items():
+                    new_v = _shallow_clone(v, safe=safe, _active=active)
+                    if new_v is not v:
+                        changed = True
+                    new_dict[k] = new_v
+                if not changed:
+                    return algorithm
+                return cast("T", new_dict)
+
+            changed = False
+            new_items = []
+            for a in algorithm:
+                new_a = _shallow_clone(a, safe=safe, _active=active)
+                if new_a is not a:
+                    changed = True
+                new_items.append(new_a)
+            if not changed:
+                return algorithm
+            if algo_type is list:
+                return cast("T", new_items)
+            if algo_type is tuple:
+                return cast("T", tuple(new_items))
+            if isinstance(algorithm, tuple):
+                if hasattr(algorithm, "_asdict") and hasattr(algorithm, "_fields"):
+                    return cast("T", algo_type(*new_items))
+                return cast("T", algo_type(new_items))
+            return cast("T", algo_type(new_items))
+        finally:
+            active.discard(obj_id)
+
+    if safe:
+        raise TypeError(
+            f"Cannot reset object '{algorithm!r}' (type {algo_type}): "
+            "it does not seem to be a compatible algorithm/pipline class or general `tpcp` object as it does not "
+            "inherit from `BaseTpcpObject` or `Algorithm` or `Pipeline`."
+        )
+    return algorithm
+
+
+def reset(algorithm: T, *, safe: bool = False) -> T:
+    """Return a fresh copy of a tpcp object with all results and non-parameter attributes removed.
+
+    Use this function whenever you need a clean instance to run an inference or action method
+    without leftover results, assuming that parameters will not be modified.
+    Use :func:`clone` instead whenever parameters will be modified (for example before calling
+    ``set_params`` or ``self_optimize``).
+
+    When ``runtime_safety_checks`` is ``True`` (the default), this delegates to :func:`clone`
+    and deep-copies all parameters for full isolation.
+    When ``runtime_safety_checks`` is ``False`` (via :func:`~tpcp.set_config` or
+    :func:`~tpcp.config_context`), this returns a **shallow copy**: nested
+    :class:`~tpcp.BaseTpcpObject` instances (including inside standard Python containers) are
+    recreated with only their constructor parameters—dropping all results and non-parameter
+    attributes—while non-tpcp leaf parameter objects (such as fitted models, arrays, or
+    DataFrames) are kept by reference without deep-copying them.
+
+    Parameters
+    ----------
+    algorithm : {list, tuple, set, dict} of algorithm instance or a single algorithm instance
+        The algorithm or group of algorithms to reset.
+    safe : bool, default=False
+        If safe is True, raise a ``TypeError`` if ``algorithm`` is not a :class:`~tpcp.BaseTpcpObject`
+        (or a supported container of them).
+
+    """
+    if _runtime_safety_checks.get():
+        return clone(algorithm, safe=safe)
+    return _shallow_clone(algorithm, safe=safe)
 
 
 class BaseFactory:
