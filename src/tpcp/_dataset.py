@@ -12,11 +12,9 @@ import numpy as np
 import pandas as pd
 
 from tpcp._base import (
-    _IMMUTABLE_ATOMIC_TYPES,
     BaseTpcpObject,
-    _get_param_names_tuple,
+    _clone_tpcp_object,
     _recursive_validate,
-    clone,
     get_param_names,
 )
 from tpcp._hash import custom_hash
@@ -76,27 +74,26 @@ def _get_col_lists_if_no_na(
 ) -> list[list[Any]] | None:
     """Extract column values as Python lists if no grouping column contains NaN/NA."""
     if all_columns:
-        arrays = list(index._iter_column_arrays())
+        series_list = [s for _, s in index.items()]
     else:
-        col_locs = [index.columns.get_loc(c) for c in cols]
-        # Handle duplicate column names safely by falling back to pandas
-        if any(not isinstance(loc, int) for loc in col_locs):
+        if not index.columns.is_unique:
             return None
-        arrays = [index._ixs(loc, axis=1)._values for loc in col_locs]
+        series_list = [index[c] for c in cols]
     col_lists: list[list[Any]] = []
-    for arr in arrays:
-        if type(arr) is np.ndarray and arr.dtype.kind in ("i", "u", "b", "U", "S"):
-            col_lists.append(arr.tolist())
+    for s in series_list:
+        dtype = s.dtype
+        if isinstance(dtype, np.dtype) and dtype.kind in ("i", "u", "b", "U", "S"):
+            col_lists.append(s.to_numpy().tolist())
             continue
-        if isinstance(arr, pd.arrays.StringArray) and hasattr(arr, "_ndarray"):
-            lst = arr._ndarray.tolist()
+        if isinstance(dtype, pd.StringDtype):
+            lst = s.to_numpy().tolist()
             if all(type(v) is str for v in lst):
                 col_lists.append(lst)
                 continue
             return None
-        if pd.isna(arr).any():
+        if s.isna().any():
             return None
-        col_lists.append(arr.tolist())
+        col_lists.append(s.to_numpy().tolist())
     return col_lists
 
 
@@ -337,7 +334,7 @@ class _Dataset(BaseTpcpObject, Generic[GroupLabelT]):
         """Get all datapoint labels of the dataset (i.e. a list of the rows of the index as named tuples)."""
         index = self.index
         group_label_type, label_fields, _ = _get_group_label_meta(type(self))
-        col_lists = [arr.tolist() for arr in index._iter_column_arrays()]
+        col_lists = [s.to_numpy().tolist() for _, s in index.items()]
         if label_fields:
             return list(map(group_label_type, *col_lists))
         nt_cls = _get_group_label_namedtuple_cls(type(self).__name__ + "GroupLabel", tuple(index.columns))
@@ -407,35 +404,9 @@ class _Dataset(BaseTpcpObject, Generic[GroupLabelT]):
     def _clone_with_overrides(self, **overrides: Any) -> Self:
         """Clone dataset parameters while directly substituting overridden fields (e.g., ``subset_index``)."""
         cls = type(self)
-        if (
-            cls.clone is not BaseTpcpObject.clone
-            or cls.set_params is not BaseTpcpObject.set_params
-            or cls.get_params is not BaseTpcpObject.get_params
-        ):
+        if cls.clone is not BaseTpcpObject.clone or cls.set_params is not BaseTpcpObject.set_params:
             return self.clone().set_params(**overrides)
-
-        if not cls.__dict__.get("__tpcp_validated_hidden__", False):
-            _recursive_validate(cls)
-        valid_fields = _get_param_names_tuple(cls)
-        default_clone_param = getattr(cls.__clone_param__, "__func__", None) is BaseTpcpObject.__clone_param__.__func__
-        new_params: dict[str, Any] = {}
-        for name in valid_fields:
-            if name in overrides:
-                new_params[name] = overrides[name]
-            else:
-                val = getattr(self, name)
-                if default_clone_param:
-                    new_params[name] = val if type(val) in _IMMUTABLE_ATOMIC_TYPES else clone(val, safe=False)
-                else:
-                    new_params[name] = cls.__clone_param__(name, val)
-
-        new_object = cls(**new_params)
-        for name, param1 in new_params.items():
-            if getattr(new_object, name) is not param1:
-                raise RuntimeError(
-                    f"Cannot clone object {self}, as the constructor either does not set or modifies parameter {name}"
-                )
-        return new_object
+        return _clone_tpcp_object(self, overrides)
 
     def __getitem__(self, subscript: int | Sequence[int] | np.ndarray | slice) -> Self:
         """Return a dataset object containing only the selected row indices of `self.group_labels`."""
@@ -682,18 +653,18 @@ class _Dataset(BaseTpcpObject, Generic[GroupLabelT]):
             return n_rows == 1
         for c in cols:
             s = index[c]
-            arr = s._values
-            if isinstance(arr, pd.arrays.StringArray) and hasattr(arr, "_ndarray"):
-                vals = arr._ndarray.tolist()
+            dtype = s.dtype
+            if isinstance(dtype, pd.StringDtype):
+                vals = s.to_numpy().tolist()
                 first = vals[0]
                 if type(first) is str:
                     if not all(type(v) is str and v == first for v in vals):
                         return False
                     continue
                 return len(index[cols].drop_duplicates()) == 1
-            if pd.isna(arr).any():
+            if s.isna().any():
                 return len(index[cols].drop_duplicates()) == 1
-            vals = arr.tolist()
+            vals = s.to_numpy().tolist()
             first = vals[0]
             if not all(v == first for v in vals):
                 return False
