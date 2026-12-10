@@ -9,6 +9,7 @@ from numpydoc.docscrape import NumpyDocString
 
 from tpcp import (
     Algorithm,
+    config_context,
     get_action_method,
     get_action_params,
     get_param_names,
@@ -183,7 +184,8 @@ class TestAlgorithmMixin(Generic[BaseTpcpObjectT]):
         """Test that the algorithm passes the safe action checks."""
         action_method = get_action_method(after_action_instance)
         action_params = get_action_params(after_action_instance)
-        if getattr(action_method, ACTION_METHOD_INDICATOR, False):
-            action_method(**action_params)
-        else:
-            make_action_safe(action_method)(after_action_instance, **action_params)
+        with config_context(runtime_safety_checks=True):
+            if getattr(action_method, ACTION_METHOD_INDICATOR, False):
+                action_method(**action_params)
+            else:
+                make_action_safe(action_method)(after_action_instance, **action_params)

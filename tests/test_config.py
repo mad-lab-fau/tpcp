@@ -161,3 +161,44 @@ def test_reset_respects_runtime_safety_checks_in_parallel_workers(n_jobs, backen
     reset_default = algo.reset()
     assert reset_default is not algo
     assert reset_default.value is not algo.value
+
+
+def test_make_action_safe_unchecked_handles_bound_method():
+    class BoundAlgo(Algorithm):
+        _action_methods = "detect"
+
+        def __init__(self, scale=1):
+            self.scale = scale
+
+        def detect(self, x):
+            self.out_ = x * self.scale
+            return self
+
+    algo = BoundAlgo(scale=3)
+    with config_context(runtime_safety_checks=False):
+        out = make_action_safe(algo.detect)(algo, x=4)
+    assert out is algo
+    assert algo.out_ == 12
+
+
+def test_algorithm_mixin_enforces_safe_action_checks_even_when_disabled():
+    from tpcp.testing import TestAlgorithmMixin
+
+    class BrokenUndecoratedAlgo(Algorithm):
+        _action_methods = "run"
+
+        def __init__(self, value=1):
+            self.value = value
+
+        def run(self, x):
+            self.value += x
+            self.res_ = self.value
+            return self
+
+    class _MixinCheck(TestAlgorithmMixin):
+        ALGORITHM_CLASS = BrokenUndecoratedAlgo
+
+    instance = BrokenUndecoratedAlgo(value=1)
+    instance.x = 5
+    with config_context(runtime_safety_checks=False), pytest.raises(ValueError, match="did modify the parameters"):
+        _MixinCheck().test_passes_safe_action_checks(instance)

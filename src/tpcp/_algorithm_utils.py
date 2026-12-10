@@ -368,9 +368,13 @@ def make_action_safe(action_method: Callable[P, T]) -> Callable[P, T]:
         # duplicated checks.
         return action_method
 
+    is_bound = hasattr(action_method, "__self__")
+
     @wraps(action_method)
     def safe_wrapped(*args: P.args, **kwargs: P.kwargs) -> AlgorithmT:
         if not _runtime_safety_checks.get():
+            if is_bound:
+                return action_method(*args[1:], **kwargs)
             return action_method(*args, **kwargs)
         self: AlgorithmT = args[0]
         if action_method.__name__ not in get_action_methods_names(self):
