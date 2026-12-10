@@ -389,6 +389,18 @@ def test_fast_hash_numpy_strides_structured_scalars_and_reordered_fields():
     assert custom_hash(reordered) == custom_hash(reordered)
     assert custom_hash(reordered) != custom_hash(np.zeros(1, dtype=[("a", "i4"), ("b", "i4")]))
 
+    # Structured field dtype metadata and typed field titles are preserved
+    dt_meta1 = np.dtype([("x", np.dtype("i4", metadata={"unit": "m"}))])
+    dt_meta2 = np.dtype([("x", np.dtype("i4", metadata={"unit": "s"}))])
+    assert custom_hash(np.zeros(1, dtype=dt_meta1)) != custom_hash(np.zeros(1, dtype=dt_meta2))
+    assert custom_hash(np.zeros(1, dtype=np.dtype("i4", metadata={"unit": "m"}))) != custom_hash(
+        np.zeros(1, dtype=np.dtype("i4", metadata={"unit": "s"}))
+    )
+
+    dt_title_int = np.dtype([((1, "x"), "i4")])
+    dt_title_str = np.dtype([(("1", "x"), "i4")])
+    assert custom_hash(np.zeros(1, dtype=dt_title_int)) != custom_hash(np.zeros(1, dtype=dt_title_str))
+
 
 def test_fast_hash_pandas_freq_flags_and_partial_attrs():
     # DatetimeIndex / TimedeltaIndex frequency metadata is preserved

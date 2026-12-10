@@ -483,32 +483,45 @@ def _is_pure_python_state_type(cls: type) -> bool:
     return False
 
 
-def _hash_numpy_dtype(dtype: Any, update: Callable[[bytes | memoryview], None]) -> None:
-    """Hash a NumPy dtype completely, including structured/overlapping fields and subarray dtypes."""
+def _hash_numpy_dtype(
+    dtype: Any, hasher: Any, update: Any, active: set[int], coerce_mmap: bool, lib: _LibTypes
+) -> None:
+    """Hash a NumPy dtype completely, including metadata, structured/overlapping fields, and subarray dtypes."""
+    meta = dtype.metadata
     if dtype.names is None and dtype.subdtype is None:
         _hash_str(dtype.str, update)
+        if meta is None:
+            update(b"M0")
+        else:
+            update(b"M1")
+            _hash_dict(dict(meta), hasher, update, active, coerce_mmap, lib)
         return
     if dtype.subdtype is not None:
         sub_dt, sub_shape = dtype.subdtype
         update(b"DSUB")
-        _hash_numpy_dtype(sub_dt, update)
+        _hash_numpy_dtype(sub_dt, hasher, update, active, coerce_mmap, lib)
         update(_PACK_Q(len(sub_shape)))
         for dim in sub_shape:
             update(_PACK_Q(dim))
-        return
-    update(b"DSTR")
-    update(_PACK_BQQ(1 if dtype.isalignedstruct else 0, dtype.itemsize, len(dtype.names)))
-    fields = dtype.fields
-    for name in dtype.names:
-        _hash_str(name, update)
-        entry = fields[name]
-        update(_PACK_Q(entry[1]))
-        if len(entry) == 3:
-            update(b"T1")
-            _hash_str(str(entry[2]), update)
-        else:
-            update(b"T0")
-        _hash_numpy_dtype(entry[0], update)
+    else:
+        update(b"DSTR")
+        update(_PACK_BQQ(1 if dtype.isalignedstruct else 0, dtype.itemsize, len(dtype.names)))
+        fields = dtype.fields
+        for name in dtype.names:
+            _hash_str(name, update)
+            entry = fields[name]
+            update(_PACK_Q(entry[1]))
+            if len(entry) == 3:
+                update(b"T1")
+                _hash_obj(entry[2], hasher, update, active, coerce_mmap, lib)
+            else:
+                update(b"T0")
+            _hash_numpy_dtype(entry[0], hasher, update, active, coerce_mmap, lib)
+    if meta is None:
+        update(b"M0")
+    else:
+        update(b"M1")
+        _hash_dict(dict(meta), hasher, update, active, coerce_mmap, lib)
 
 
 def _hash_numpy_array(  # noqa: C901, PLR0912
@@ -528,7 +541,7 @@ def _hash_numpy_array(  # noqa: C901, PLR0912
     else:
         update(b"NP")
     dtype = arr.dtype
-    _hash_numpy_dtype(dtype, update)
+    _hash_numpy_dtype(dtype, hasher, update, active, coerce_mmap, lib)
     shape = arr.shape
     ndim = len(shape)
     if ndim == 1:
@@ -736,7 +749,7 @@ def _hash_obj(  # noqa: C901, PLR0911, PLR0912, PLR0915
             _hash_str(t.__module__, update)
             _hash_str(t.__qualname__, update)
             dtype = val.dtype
-            _hash_numpy_dtype(dtype, update)
+            _hash_numpy_dtype(dtype, hasher, update, active, coerce_mmap, lib)
             if dtype.hasobject:
                 _hash_obj(val.item(), hasher, update, active, coerce_mmap, lib)
             else:
