@@ -985,3 +985,146 @@ def test_clone_edge_cases_and_stdout_suppression(capsys):
     captured = capsys.readouterr()
     assert captured.out == ""
     assert noisy_clone.val == 7
+
+
+def test_reset_deep_clones_by_default_and_shallow_clones_when_disabled():
+    from collections import namedtuple
+
+    from tpcp import config_context, reset
+
+    class UncopyableModel:
+        def __deepcopy__(self, memo):
+            raise AssertionError("deepcopy must not be called during shallow reset")
+
+    class LeafAlgo(BaseTpcpObject):
+        def __init__(self, model, weights):
+            self.model = model
+            self.weights = weights
+
+    class CompositeAlgo(BaseTpcpObject):
+        _composite_params = ("steps",)
+
+        def __init__(self, leaf, steps, mapping, pair, raw_list):
+            self.leaf = leaf
+            self.steps = steps
+            self.mapping = mapping
+            self.pair = pair
+            self.raw_list = raw_list
+
+    Pair = namedtuple("Pair", ["first", "second"])
+
+    # Default mode (runtime_safety_checks=True): deep clones everything and drops results + stray attrs
+    arr = np.array([1.0, 2.0])
+    leaf_safe = LeafAlgo(model={"k": [1]}, weights=arr)
+    leaf_safe.result_ = "done"
+    leaf_safe.stray = "leak"
+
+    reset_safe = leaf_safe.reset()
+    assert reset_safe is not leaf_safe
+    assert not hasattr(reset_safe, "result_")
+    assert not hasattr(reset_safe, "stray")
+    assert reset_safe.model is not leaf_safe.model
+    assert reset_safe.weights is not leaf_safe.weights
+    assert np.array_equal(reset_safe.weights, arr)
+
+    # Disabled mode (runtime_safety_checks=False): shallow copy across TPCP tree, zero deepcopy of leaves
+    model = UncopyableModel()
+    raw_list = [1, 2, 3]
+    leaf = LeafAlgo(model=model, weights=arr)
+    leaf.result_ = "leaf_res"
+    leaf.stray = "leaf_stray"
+
+    step_child = LeafAlgo(model=model, weights=arr)
+    step_child.result_ = "step_res"
+    step_child.extra = 42
+
+    dict_child = LeafAlgo(model=model, weights=arr)
+    dict_child.result_ = "dict_res"
+
+    nt_child = LeafAlgo(model=model, weights=arr)
+    nt_child.result_ = "nt_res"
+
+    outer = CompositeAlgo(
+        leaf=leaf,
+        steps=[("s1", step_child)],
+        mapping={"a": dict_child, "plain": [10, 20]},
+        pair=Pair(first=nt_child, second=arr),
+        raw_list=raw_list,
+    )
+    outer.outer_result_ = "outer_res"
+    outer.accidental_attr = "oops"
+
+    with config_context(runtime_safety_checks=False):
+        r = outer.reset()
+
+        assert r is not outer
+        assert not hasattr(r, "outer_result_")
+        assert not hasattr(r, "accidental_attr")
+
+        # Direct nested TPCP object is reset, while its non-TPCP leaf params are shared by reference
+        assert r.leaf is not leaf
+        assert not hasattr(r.leaf, "result_")
+        assert not hasattr(r.leaf, "stray")
+        assert r.leaf.model is model
+        assert r.leaf.weights is arr
+
+        # Composite list/tuple containing a TPCP object rebuilds the shells and resets the child
+        assert r.steps is not outer.steps
+        assert r.steps[0][0] == "s1"
+        assert r.steps[0][1] is not step_child
+        assert not hasattr(r.steps[0][1], "result_")
+        assert not hasattr(r.steps[0][1], "extra")
+        assert r.steps[0][1].model is model
+
+        # Dict containing a TPCP object rebuilds dict shell, resets TPCP value, keeps plain values by reference
+        assert r.mapping is not outer.mapping
+        assert r.mapping["a"] is not dict_child
+        assert not hasattr(r.mapping["a"], "result_")
+        assert r.mapping["a"].model is model
+        assert r.mapping["plain"] is outer.mapping["plain"]
+
+        # Namedtuple preserves type, resets TPCP element, keeps array by reference
+        assert isinstance(r.pair, Pair)
+        assert r.pair is not outer.pair
+        assert r.pair.first is not nt_child
+        assert not hasattr(r.pair.first, "result_")
+        assert r.pair.second is arr
+
+        # Plain container without TPCP objects is kept by reference
+        assert r.raw_list is raw_list
+
+        # Explicit clone() is unaffected by runtime_safety_checks=False and still deep-copies
+        c = leaf_safe.clone()
+        assert c is not leaf_safe
+        assert c.model is not leaf_safe.model
+        assert c.weights is not leaf_safe.weights
+
+        # Top-level reset() respects safe=True for non-TPCP objects and containers of non-TPCP objects
+        with pytest.raises(TypeError, match="Cannot reset object"):
+            reset(42, safe=True)
+        with pytest.raises(TypeError, match="Cannot reset object"):
+            reset([1, 2], safe=True)
+        assert reset(model, safe=False) is model
+
+        # Cyclic containers do not cause RecursionError
+        cyclic = []
+        cyclic.append(cyclic)
+        cyclic_algo = LeafAlgo(model=cyclic, weights=arr)
+        cyclic_reset = cyclic_algo.reset()
+        assert cyclic_reset is not cyclic_algo
+        assert cyclic_reset.model is cyclic
+
+
+def test_reset_raises_if_constructor_modifies_parameter():
+    from tpcp import config_context
+
+    class BadGetParams(BaseTpcpObject):
+        def __init__(self, x):
+            self.x = x
+
+        def get_params(self, deep: bool = True):
+            return {"x": list(self.x)}
+
+    obj = BadGetParams([1, 2])
+    with config_context(runtime_safety_checks=False), pytest.raises(RuntimeError, match="Cannot reset object"):
+        obj.reset()

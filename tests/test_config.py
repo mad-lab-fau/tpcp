@@ -30,10 +30,9 @@ def test_config_context_restores_nested_settings_after_exception():
     assert get_config()["runtime_safety_checks"] is True
     with config_context(runtime_safety_checks=False):
         assert get_config()["runtime_safety_checks"] is False
-        with pytest.raises(RuntimeError, match="inside scope"):
-            with config_context(runtime_safety_checks=True):
-                assert get_config()["runtime_safety_checks"] is True
-                raise RuntimeError("inside scope")
+        with pytest.raises(RuntimeError, match="inside scope"), config_context(runtime_safety_checks=True):
+            assert get_config()["runtime_safety_checks"] is True
+            raise RuntimeError("inside scope")
         assert get_config()["runtime_safety_checks"] is False
     assert get_config()["runtime_safety_checks"] is True
 
@@ -145,3 +144,20 @@ def test_worker_configuration_is_restored_after_each_task(fail):
             assert result.result() is False
         # The same worker also receives an ordinary task with no TPCP restoration wrapper.
         assert executor.submit(get_config).result()["runtime_safety_checks"] is True
+
+
+def _check_reset_in_worker(obj):
+    reset_obj = obj.reset()
+    return reset_obj is not obj, reset_obj.value is obj.value
+
+
+@pytest.mark.parametrize(("n_jobs", "backend"), [(1, None), (2, None), (2, "threading")])
+def test_reset_respects_runtime_safety_checks_in_parallel_workers(n_jobs, backend):
+    algo = IncorrectAction(value=[1, 2, 3])
+    with config_context(runtime_safety_checks=False):
+        tasks = [delayed(_check_reset_in_worker)(algo) for _ in range(2)]
+    assert Parallel(n_jobs=n_jobs, backend=backend)(tasks) == [(True, True), (True, True)]
+    # Outside the context, default behavior is deep cloning again
+    reset_default = algo.reset()
+    assert reset_default is not algo
+    assert reset_default.value is not algo.value
