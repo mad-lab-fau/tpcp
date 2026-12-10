@@ -359,7 +359,7 @@ def _isolate_composite_child(
         return _MISSING
     if isinstance(found, BaseTpcpObject):
         return found
-    target_id = (id(parameters) if from_params else id(obj), seg, item_name)
+    target_id = (id(parameters) if from_params else id(obj), cur_prefix if from_params else seg, item_name)
     if target_id not in cloned_targets:
         new_seq = list(comp_seq)
         new_seq[found_pos] = (item_name, clone(found, safe=False))

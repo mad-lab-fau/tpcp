@@ -1151,6 +1151,55 @@ def test_gridsearch_uses_reset_when_runtime_safety_checks_disabled_and_isolates_
     assert sorted(gs.gs_results_["agg__score"]) == [4.1, 4.2, 7.1, 7.2]
 
 
+def test_gridsearch_isolates_distinct_parameter_supplied_composite_paths_with_same_names():
+    from sklearn.linear_model import LogisticRegression
+
+    from tpcp import Algorithm, config_context
+
+    class BranchAlgo(Algorithm):
+        _composite_params = ("steps",)
+
+        def __init__(self, steps):
+            self.steps = steps
+
+    class DualBranchPipeline(Pipeline):
+        def __init__(self, a, b):
+            self.a = a
+            self.b = b
+
+        def run(self, datapoint):
+            self.score_ = float(self.a.steps[0][1].C + self.b.steps[0][1].C)
+            return self
+
+    clf_a = LogisticRegression(C=1.0)
+    clf_b = LogisticRegression(C=1.0)
+    pipe = DualBranchPipeline(
+        a=BranchAlgo([("clf", LogisticRegression(C=0.5))]),
+        b=BranchAlgo([("clf", LogisticRegression(C=0.5))]),
+    )
+    gs = GridSearch(
+        pipe,
+        ParameterGrid(
+            {
+                "a__steps": [[("clf", clf_a)]],
+                "b__steps": [[("clf", clf_b)]],
+                "a__steps__clf__C": [2.0],
+                "b__steps__clf__C": [3.0],
+            }
+        ),
+        scoring=lambda p, d: p.safe_run(d).score_,
+        return_optimized=False,
+        progress_bar=False,
+    )
+
+    with config_context(runtime_safety_checks=False):
+        gs.optimize(DummyDataset())
+
+    assert clf_a.C == 1.0
+    assert clf_b.C == 1.0
+    assert gs.gs_results_["agg__score"] == [5.0]
+
+
 def test_optimize_still_deep_clones_when_runtime_safety_checks_disabled():
     from tpcp import OptimizableParameter, config_context
 

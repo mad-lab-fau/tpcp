@@ -1274,7 +1274,11 @@ def clone(algorithm: T, *, safe: bool = False) -> T:  # noqa: C901, PLR0911
     return _clone_non_tpcp(algorithm)
 
 
-def _shallow_clone_tpcp_object(algorithm: BaseTpcpObjectT, _active: set[int] | None = None) -> BaseTpcpObjectT:
+def _shallow_clone_tpcp_object(
+    algorithm: BaseTpcpObjectT,
+    _active: set[int] | None = None,
+    _memo: dict[int, Any] | None = None,
+) -> BaseTpcpObjectT:
     """Create a fresh ``BaseTpcpObject`` shell while keeping non-tpcp leaf parameter objects by reference."""
     klass = type(algorithm)
     default_get_params = klass.get_params is BaseTpcpObject.get_params
@@ -1285,14 +1289,20 @@ def _shallow_clone_tpcp_object(algorithm: BaseTpcpObjectT, _active: set[int] | N
         new_object_params: dict[str, Any] = {}
         for name in valid_fields:
             val = getattr(algorithm, name)
-            new_object_params[name] = (
-                val if type(val) in _IMMUTABLE_ATOMIC_TYPES else _shallow_clone(val, safe=False, _active=_active)
-            )
+            if type(val) in _IMMUTABLE_ATOMIC_TYPES:
+                new_object_params[name] = val
+            elif _memo is not None:
+                new_object_params[name] = _shallow_clone_cyclic(val, safe=False, memo=_memo)
+            else:
+                new_object_params[name] = _shallow_clone(val, safe=False, _active=_active)
     else:
         new_object_params = algorithm.get_params(deep=False)
         for name, param in new_object_params.items():
             if type(param) not in _IMMUTABLE_ATOMIC_TYPES:
-                new_object_params[name] = _shallow_clone(param, safe=False, _active=_active)
+                if _memo is not None:
+                    new_object_params[name] = _shallow_clone_cyclic(param, safe=False, memo=_memo)
+                else:
+                    new_object_params[name] = _shallow_clone(param, safe=False, _active=_active)
 
     new_object = klass(**new_object_params)
     _verify_cloned_params(
@@ -1310,13 +1320,6 @@ class _CyclicTpcpContainerError(Exception):
         self.root_id = root_id
 
 
-class _TupleBackRef:
-    __slots__ = ("target_id",)
-
-    def __init__(self, target_id: int) -> None:
-        self.target_id = target_id
-
-
 def _container_contains_tpcp(obj: Any, seen: set[int]) -> bool:
     if isinstance(obj, BaseTpcpObject):
         return True
@@ -1330,24 +1333,11 @@ def _container_contains_tpcp(obj: Any, seen: set[int]) -> bool:
     return any(_container_contains_tpcp(v, seen) for v in values)
 
 
-def _patch_tuple_backrefs(memo: dict[int, Any], target_id: int, resolved: Any) -> None:
-    for container in memo.values():
-        if isinstance(container, list):
-            for idx, item in enumerate(container):
-                if isinstance(item, _TupleBackRef) and item.target_id == target_id:
-                    container[idx] = resolved
-        elif isinstance(container, dict):
-            for k, v in container.items():
-                if isinstance(v, _TupleBackRef) and v.target_id == target_id:
-                    container[k] = resolved
-
-
 def _shallow_clone_cyclic(  # noqa: C901, PLR0911, PLR0912
     obj: Any,
     *,
     safe: bool,
     memo: dict[int, Any],
-    pending_tuples: set[int],
 ) -> Any:
     obj_type = type(obj)
     if not safe and obj_type in _IMMUTABLE_ATOMIC_TYPES:
@@ -1358,7 +1348,9 @@ def _shallow_clone_cyclic(  # noqa: C901, PLR0911, PLR0912
     if obj_id in memo:
         return memo[obj_id]
     if isinstance(obj, BaseTpcpObject):
-        return _shallow_clone_tpcp_object(obj)
+        new_tpcp = _shallow_clone_tpcp_object(obj, _memo=memo)
+        memo[obj_id] = new_tpcp
+        return new_tpcp
     if not isinstance(obj, (list, tuple, dict, set, frozenset)):
         if safe:
             raise TypeError(
@@ -1372,22 +1364,20 @@ def _shallow_clone_cyclic(  # noqa: C901, PLR0911, PLR0912
     if isinstance(obj, list):
         new_list: Any = [] if obj_type is list else obj_type()
         memo[obj_id] = new_list
-        new_list.extend(_shallow_clone_cyclic(a, safe=safe, memo=memo, pending_tuples=pending_tuples) for a in obj)
+        new_list.extend(_shallow_clone_cyclic(a, safe=safe, memo=memo) for a in obj)
         return new_list
     if isinstance(obj, dict):
         new_dict: dict[Any, Any] = {}
         memo[obj_id] = new_dict
         for k, v in obj.items():
-            new_dict[k] = _shallow_clone_cyclic(v, safe=safe, memo=memo, pending_tuples=pending_tuples)
+            new_dict[k] = _shallow_clone_cyclic(v, safe=safe, memo=memo)
         return new_dict
     if isinstance(obj, tuple):
-        if obj_id in pending_tuples:
-            return _TupleBackRef(obj_id)
-        pending_tuples.add(obj_id)
-        try:
-            items = [_shallow_clone_cyclic(a, safe=safe, memo=memo, pending_tuples=pending_tuples) for a in obj]
-        finally:
-            pending_tuples.discard(obj_id)
+        # Like stdlib copy._deepcopy_tuple: rebuild elements first; if a nested mutable
+        # cycle already visited and constructed this tuple, reuse memo[obj_id].
+        items = [_shallow_clone_cyclic(a, safe=safe, memo=memo) for a in obj]
+        if obj_id in memo:
+            return memo[obj_id]
         if obj_type is tuple:
             new_tuple: Any = tuple(items)
         elif hasattr(obj, "_asdict") and hasattr(obj, "_fields"):
@@ -1395,10 +1385,16 @@ def _shallow_clone_cyclic(  # noqa: C901, PLR0911, PLR0912
         else:
             new_tuple = obj_type(items)
         memo[obj_id] = new_tuple
-        _patch_tuple_backrefs(memo, obj_id, new_tuple)
         return new_tuple
-    items = [_shallow_clone_cyclic(a, safe=safe, memo=memo, pending_tuples=pending_tuples) for a in obj]
-    return obj_type(items)
+    if isinstance(obj, set):
+        new_set: Any = set() if obj_type is set else obj_type()
+        memo[obj_id] = new_set
+        new_set.update(_shallow_clone_cyclic(a, safe=safe, memo=memo) for a in obj)
+        return new_set
+    items = [_shallow_clone_cyclic(a, safe=safe, memo=memo) for a in obj]
+    new_frozenset = obj_type(items)
+    memo[obj_id] = new_frozenset
+    return new_frozenset
 
 
 def _shallow_clone(algorithm: T, *, safe: bool = False, _active: set[int] | None = None) -> T:  # noqa: C901, PLR0911, PLR0912
@@ -1462,7 +1458,7 @@ def _shallow_clone(algorithm: T, *, safe: bool = False, _active: set[int] | None
         except _CyclicTpcpContainerError as exc:
             if exc.root_id != obj_id:
                 raise
-            return cast("T", _shallow_clone_cyclic(algorithm, safe=safe, memo={}, pending_tuples=set()))
+            return cast("T", _shallow_clone_cyclic(algorithm, safe=safe, memo={}))
         finally:
             active.discard(obj_id)
 

@@ -1136,6 +1136,32 @@ def test_reset_deep_clones_by_default_and_shallow_clones_when_disabled():
         assert not hasattr(parent_cyclic_dict_reset.model["self"]["child"], "result_")
         assert parent_cyclic_dict_reset.model["child"].model is model
 
+        # Cycle passing through a TPCP child's own parameters resolves through memo without RecursionError
+        tpcp_cycle_list: list[Any] = []
+        tpcp_cycle_child = LeafAlgo(model=tpcp_cycle_list, weights=arr)
+        tpcp_cycle_child.result_ = "stale"
+        tpcp_cycle_list.append(tpcp_cycle_child)
+        tpcp_cycle_reset = LeafAlgo(model=tpcp_cycle_list, weights=arr).reset()
+        assert tpcp_cycle_reset.model is not tpcp_cycle_list
+        assert tpcp_cycle_reset.model[0] is not tpcp_cycle_child
+        assert not hasattr(tpcp_cycle_reset.model[0], "result_")
+        assert tpcp_cycle_reset.model[0].model is tpcp_cycle_reset.model
+
+        # Tuple-rooted cycle through a nested tuple rebuilds cleanly with no placeholder leakage
+        tuple_cycle_list: list[Any] = []
+        tuple_cycle_child = LeafAlgo(model=model, weights=arr)
+        tuple_cycle_child.result_ = "stale"
+        t_root = (tuple_cycle_child, tuple_cycle_list)
+        u_nested = (t_root,)
+        tuple_cycle_list.append(u_nested)
+        tuple_cycle_reset = LeafAlgo(model=t_root, weights=arr).reset()
+        assert isinstance(tuple_cycle_reset.model, tuple)
+        assert tuple_cycle_reset.model[0] is not tuple_cycle_child
+        assert not hasattr(tuple_cycle_reset.model[0], "result_")
+        assert tuple_cycle_reset.model[0].model is model
+        assert tuple_cycle_reset.model[1][0][0] is tuple_cycle_reset.model
+        assert tuple_cycle_reset.model[1][0][0][0] is tuple_cycle_reset.model[0]
+
 
 def test_reset_raises_if_constructor_modifies_parameter():
     from tpcp import config_context
