@@ -1312,6 +1312,19 @@ def test_gridsearch_isolates_grid_supplied_estimator_below_sklearn_pipeline():
         assert sorted(gs_sibling.gs_results_["agg__score"]) == [4.0, 8.0]
 
 
+class _CustomHookEst:
+    def __init__(self, c=1.0):
+        self.c = c
+
+    def set_params(self, **params):
+        for k, v in params.items():
+            setattr(self, k, v)
+        return self
+
+    def __deepcopy__(self, memo):
+        raise AssertionError("deepcopy must not bypass __clone_param__ during refit")
+
+
 def test_gridsearch_return_optimized_respects_custom_clone_param_hook():
     from tpcp import config_context
 
@@ -1352,7 +1365,35 @@ def test_gridsearch_return_optimized_respects_custom_clone_param_hook():
     assert gs.optimized_pipeline_.box.val == 5.0
     assert gs.optimized_pipeline_.box is not b2
 
-    # Grid-supplied TPCP algorithm with nested override in best_params_ must not be mutated
+    # Scalar nested update on a non-tpcp estimator managed via __clone_param__ must not call deepcopy
+    class EstHookPipeline(Pipeline):
+        def __init__(self, model):
+            self.model = model
+
+        @classmethod
+        def __clone_param__(cls, param_name, value):
+            if param_name == "model":
+                return _CustomHookEst(value.c)
+            return super().__clone_param__(param_name, value)
+
+        def run(self, datapoint):
+            self.score_ = float(self.model.c)
+            return self
+
+    orig_est = _CustomHookEst(1.0)
+    gs_est = GridSearch(
+        EstHookPipeline(orig_est),
+        ParameterGrid({"model__c": [2.0, 4.0]}),
+        scoring=lambda p, d: p.safe_run(d).score_,
+        return_optimized=True,
+        progress_bar=False,
+    ).optimize(DummyDataset())
+
+    assert orig_est.c == 1.0
+    assert gs_est.optimized_pipeline_.model.c == 4.0
+
+
+def test_gridsearch_return_optimized_does_not_mutate_grid_supplied_tpcp_object():
     from tpcp import Algorithm
 
     class InnerParamAlgo(Algorithm):
@@ -1379,6 +1420,95 @@ def test_gridsearch_return_optimized_respects_custom_clone_param_hook():
     assert grid_algo.a == 1
     assert gs_tpcp.best_params_["algo"].a == 1
     assert gs_tpcp.optimized_pipeline_.algo.a == 3
+
+
+def test_gridsearch_nested_sklearn_steps_tuple_cv_and_explicit_override():
+    import numpy as np
+    from sklearn.base import BaseEstimator
+    from sklearn.calibration import CalibratedClassifierCV
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.pipeline import Pipeline as SklearnPipeline
+
+    from tpcp import config_context
+
+    class UncopyableDiscardedEst(BaseEstimator):
+        def __deepcopy__(self, memo):
+            raise AssertionError("discarded step overridden by explicit replacement must not be deepcopied")
+
+    class NestedSklearnPipe(Pipeline):
+        def __init__(self, model):
+            self.model = model
+
+        def run(self, datapoint):
+            inner = self.model.named_steps["inner"]
+            self.score_ = float(inner.named_steps["clf"].C)
+            return self
+
+    # 1. Nested sklearn Pipeline `model__inner__steps` (both list and tuple) + `model__inner__clf__C`
+    for make_seq in (list, tuple):
+        inner_clf = LogisticRegression(C=1.0)
+        outer = NestedSklearnPipe(SklearnPipeline([("inner", SklearnPipeline([("clf", LogisticRegression(C=0.5))]))]))
+        gs_nested = GridSearch(
+            outer,
+            ParameterGrid(
+                {
+                    "model__inner__steps": [make_seq([("clf", inner_clf)])],
+                    "model__inner__clf__C": [2.0, 6.0],
+                }
+            ),
+            scoring=lambda p, d: p.safe_run(d).score_,
+            return_optimized=False,
+            progress_bar=False,
+        )
+        with config_context(runtime_safety_checks=False):
+            gs_nested.optimize(DummyDataset())
+        assert inner_clf.C == 1.0
+        assert sorted(gs_nested.gs_results_["agg__score"]) == [2.0, 6.0]
+
+    # 2. Explicit step replacement (`model__inner__clf`) overrides discarded entry in `model__inner__steps`
+    discarded = UncopyableDiscardedEst()
+    replacement_clf = LogisticRegression(C=1.0)
+    outer_override = NestedSklearnPipe(
+        SklearnPipeline([("inner", SklearnPipeline([("clf", LogisticRegression(C=0.5))]))])
+    )
+    gs_override = GridSearch(
+        outer_override,
+        ParameterGrid(
+            {
+                "model__inner__steps": [[("clf", discarded)]],
+                "model__inner__clf": [replacement_clf],
+                "model__inner__clf__C": [3.0, 5.0],
+            }
+        ),
+        scoring=lambda p, d: p.safe_run(d).score_,
+        return_optimized=False,
+        progress_bar=False,
+    )
+    with config_context(runtime_safety_checks=False):
+        gs_override.optimize(DummyDataset())
+    assert replacement_clf.C == 1.0
+    assert sorted(gs_override.gs_results_["agg__score"]) == [3.0, 5.0]
+
+    # 3. Non-named list of tuples with unhashable NumPy arrays (`model__cv`) does not raise TypeError
+    class CalibratedPipe(Pipeline):
+        def __init__(self, model):
+            self.model = model
+
+        def run(self, datapoint):
+            self.score_ = float(self.model.estimator.C)
+            return self
+
+    splits = [(np.array([0, 1]), np.array([2, 3]))]
+    gs_cv = GridSearch(
+        CalibratedPipe(CalibratedClassifierCV(estimator=LogisticRegression(C=0.5))),
+        ParameterGrid({"model__cv": [splits], "model__estimator__C": [2.0, 4.0]}),
+        scoring=lambda p, d: p.safe_run(d).score_,
+        return_optimized=False,
+        progress_bar=False,
+    )
+    with config_context(runtime_safety_checks=False):
+        gs_cv.optimize(DummyDataset())
+    assert sorted(gs_cv.gs_results_["agg__score"]) == [2.0, 4.0]
 
 
 def test_gridsearch_composite_param_grid_preserves_untouched_siblings_by_reference():
