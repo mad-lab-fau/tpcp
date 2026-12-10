@@ -29,7 +29,7 @@ from tpcp._algorithm_utils import (
     _split_returns,
 )
 from tpcp._base import NOTHING, _get_annotated_fields_of_type
-from tpcp._config import _action_safety_checks
+from tpcp._config import _runtime_safety_checks
 from tpcp._dataset import DatasetT
 from tpcp._optimize import BaseOptimize
 from tpcp._parameters import Parameter, _ParaTypes
@@ -439,7 +439,7 @@ class GridSearch(BaseOptimize[PipelineT, DatasetT], Generic[PipelineT, DatasetT]
             results = []
             for make_context, paras in pbar(iter_with_warning_error_context(self.parameter_grid)):
                 with make_context("parameter_candidate", {"parameters": paras}):
-                    token = _action_safety_checks.set(_action_safety_checks.get())
+                    token = _runtime_safety_checks.set(_runtime_safety_checks.get())
                     try:
                         res = _score(
                             self.pipeline.clone(),
@@ -451,7 +451,7 @@ class GridSearch(BaseOptimize[PipelineT, DatasetT], Generic[PipelineT, DatasetT]
                             return_times=True,
                         )
                     finally:
-                        _action_safety_checks.reset(token)
+                        _runtime_safety_checks.reset(token)
                     results.append(res)
         else:
 
