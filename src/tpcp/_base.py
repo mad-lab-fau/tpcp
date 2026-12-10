@@ -40,6 +40,7 @@ import pandas as pd
 from sklearn.base import BaseEstimator
 
 from tpcp._parameters import _ParaTypes
+from tpcp._utils._general import _DEVNULL
 from tpcp.exceptions import (
     MutableDefaultsError,
     PotentialUserErrorWarning,
@@ -225,28 +226,6 @@ Sentinel to indicate the lack of a value when ``None`` is ambiguous.
 """
 
 _SENTINEL = object()
-
-
-class _DevNull:
-    """In-memory null writer avoiding repeated OS open/close syscalls for os.devnull."""
-
-    __slots__ = ()
-    encoding = "utf-8"
-
-    def write(self, s: str) -> int:
-        return len(s)
-
-    def writelines(self, lines: Iterable[str]) -> None:
-        pass
-
-    def flush(self) -> None:
-        pass
-
-    def isatty(self) -> bool:
-        return False
-
-
-_DEVNULL = _DevNull()
 
 _IMMUTABLE_ATOMIC_TYPES = frozenset(
     {
@@ -1076,34 +1055,10 @@ def _is_builtin_class_instance(obj: Any) -> bool:
     return type(obj).__module__ == "builtins"
 
 
-def _clone_keras_model(obj: Any, keras_mod: Any) -> Any:  # noqa: C901
-    """Clone a Keras model, avoiding wasted random weight initialization and NumPy round-trips when possible."""
+def _clone_keras_model(obj: Any, keras_mod: Any) -> Any:
+    """Clone a Keras model, preferring direct variable assignment over NumPy weight round-trips."""
+    model_copy = keras_mod.models.clone_model(obj)
     src_weights = getattr(obj, "weights", None)
-    if getattr(obj, "built", False) and src_weights:
-        saved_inits: list[tuple[Any, dict[str, Any]]] = []
-
-        def _zero_init_clone_fn(layer: Any) -> Any:
-            cfg = layer.get_config()
-            orig_inits: dict[str, Any] = {}
-            for k, v in list(cfg.items()):
-                if k.endswith("_initializer") and v is not None and hasattr(layer, k):
-                    orig_inits[k] = getattr(layer, k)
-                    cfg[k] = "zeros"
-            new_layer = type(layer).from_config(cfg)
-            if orig_inits:
-                saved_inits.append((new_layer, orig_inits))
-            return new_layer
-
-        try:
-            model_copy = keras_mod.models.clone_model(obj, clone_function=_zero_init_clone_fn)
-            for new_layer, orig_inits in saved_inits:
-                for k, orig_val in orig_inits.items():
-                    setattr(new_layer, k, copy.deepcopy(orig_val))
-        except Exception:  # noqa: BLE001 - custom layers may not accept temporary zero initializers
-            model_copy = keras_mod.models.clone_model(obj)
-    else:
-        model_copy = keras_mod.models.clone_model(obj)
-
     dst_weights = getattr(model_copy, "weights", None)
     if src_weights and dst_weights and len(dst_weights) == len(src_weights):
         try:
@@ -1161,7 +1116,58 @@ def _clone_non_tpcp(obj: Any) -> Any:  # noqa: PLR0911
         sys.stdout = old_stdout
 
 
-def clone(algorithm: T, *, safe: bool = False) -> T:  # noqa: C901, PLR0911, PLR0912
+def _clone_tpcp_object(algorithm: BaseTpcpObjectT, overrides: dict[str, Any] | None = None) -> BaseTpcpObjectT:  # noqa: C901, PLR0912
+    """Clone a ``BaseTpcpObject`` instance, optionally substituting overrides without cloning replaced values."""
+    klass = type(algorithm)
+    default_get_params = klass.get_params is BaseTpcpObject.get_params
+    default_clone_param = getattr(klass.__clone_param__, "__func__", None) is BaseTpcpObject.__clone_param__.__func__
+    if default_get_params:
+        if not klass.__dict__.get("__tpcp_validated_hidden__", False):
+            _recursive_validate(klass)
+        valid_fields = _get_param_names_tuple(klass)
+        new_object_params: dict[str, Any] = {}
+        for name in valid_fields:
+            if overrides is not None and name in overrides:
+                new_object_params[name] = overrides[name]
+            else:
+                val = getattr(algorithm, name)
+                if default_clone_param:
+                    new_object_params[name] = val if type(val) in _IMMUTABLE_ATOMIC_TYPES else clone(val, safe=False)
+                else:
+                    new_object_params[name] = klass.__clone_param__(name, val)
+    else:
+        new_object_params = algorithm.get_params(deep=False)
+        for name, param in new_object_params.items():
+            if overrides is not None and name in overrides:
+                new_object_params[name] = overrides[name]
+            elif default_clone_param:
+                if type(param) not in _IMMUTABLE_ATOMIC_TYPES:
+                    new_object_params[name] = clone(param, safe=False)
+            else:
+                new_object_params[name] = klass.__clone_param__(name, param)
+
+    new_object = klass(**new_object_params)
+
+    # quick sanity check of the parameters of the clone
+    if default_get_params:
+        for name, param1 in new_object_params.items():
+            if getattr(new_object, name) is not param1:
+                raise RuntimeError(
+                    f"Cannot clone object {algorithm}, as the constructor either does not set or modifies "
+                    f"parameter {name}"
+                )
+    else:
+        params_set = new_object.get_params(deep=False)
+        for name, param1 in new_object_params.items():
+            if param1 is not params_set[name]:
+                raise RuntimeError(
+                    f"Cannot clone object {algorithm}, as the constructor either does not set or modifies "
+                    f"parameter {name}"
+                )
+    return new_object
+
+
+def clone(algorithm: T, *, safe: bool = False) -> T:  # noqa: C901, PLR0911
     """Construct a new algorithm object with the same parameters.
 
     This is a modified version from sklearn and the original was published under a BSD-3 license and the original file
@@ -1201,53 +1207,7 @@ def clone(algorithm: T, *, safe: bool = False) -> T:  # noqa: C901, PLR0911, PLR
     # Compared to sklearn, we check specifically for BaseTpcpObject and not just if `get_params` is defined on the
     # object.
     if isinstance(algorithm, BaseTpcpObject):
-        klass = algo_type
-        default_get_params = klass.get_params is BaseTpcpObject.get_params
-        default_clone_param = (
-            getattr(klass.__clone_param__, "__func__", None) is BaseTpcpObject.__clone_param__.__func__
-        )
-        if default_get_params:
-            if not klass.__dict__.get("__tpcp_validated_hidden__", False):
-                _recursive_validate(klass)
-            valid_fields = _get_param_names_tuple(klass)
-            if default_clone_param:
-                new_object_params = {}
-                for name in valid_fields:
-                    val = getattr(algorithm, name)
-                    new_object_params[name] = val if type(val) in _IMMUTABLE_ATOMIC_TYPES else clone(val, safe=False)
-            else:
-                new_object_params = {
-                    name: klass.__clone_param__(name, getattr(algorithm, name)) for name in valid_fields
-                }
-        else:
-            new_object_params = algorithm.get_params(deep=False)
-            if default_clone_param:
-                for name, param in new_object_params.items():
-                    if type(param) not in _IMMUTABLE_ATOMIC_TYPES:
-                        new_object_params[name] = clone(param, safe=False)
-            else:
-                for name, param in new_object_params.items():
-                    new_object_params[name] = klass.__clone_param__(name, param)
-
-        new_object = klass(**new_object_params)
-
-        # quick sanity check of the parameters of the clone
-        if default_get_params:
-            for name, param1 in new_object_params.items():
-                if getattr(new_object, name) is not param1:
-                    raise RuntimeError(
-                        f"Cannot clone object {algorithm}, as the constructor either does not set or modifies "
-                        f"parameter {name}"
-                    )
-        else:
-            params_set = new_object.get_params(deep=False)
-            for name, param1 in new_object_params.items():
-                if param1 is not params_set[name]:
-                    raise RuntimeError(
-                        f"Cannot clone object {algorithm}, as the constructor either does not set or modifies "
-                        f"parameter {name}"
-                    )
-        return new_object
+        return _clone_tpcp_object(algorithm)
 
     # Handle subclasses of tuple (including namedtuples), dict, list, set, frozenset
     if isinstance(algorithm, tuple):

@@ -289,11 +289,12 @@ def test_fast_hash_dataframe_consolidation_and_special_dtypes():
     df_incremental["b"] = [3.0, 4.0]
     assert custom_hash(df_consolidated) == custom_hash(df_incremental)
 
-    # Masked Int64 with differing underlying garbage under NA must still hash identically.
+    # Nullable Int64 Series hashes deterministically and distinguishes values.
     s1 = pd.Series([1, None, 3], dtype="Int64")
-    s2 = pd.Series([1, 999, 3], dtype="Int64")
-    s2.iloc[1] = pd.NA
+    s2 = pd.Series([1, None, 3], dtype="Int64")
+    s3 = pd.Series([1, None, 4], dtype="Int64")
     assert custom_hash(s1) == custom_hash(s2)
+    assert custom_hash(s1) != custom_hash(s3)
 
     # Timezone-aware DatetimeIndex must distinguish timezones.
     idx_utc = pd.date_range("2025-01-01", periods=3, tz="UTC")

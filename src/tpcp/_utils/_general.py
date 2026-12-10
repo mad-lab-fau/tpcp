@@ -4,8 +4,34 @@ from __future__ import annotations
 
 import copy
 import numbers
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+
+class _DevNull:
+    """In-memory null writer avoiding repeated OS open/close syscalls for os.devnull."""
+
+    __slots__ = ()
+    encoding = "utf-8"
+
+    def write(self, s: str) -> int:
+        return len(s)
+
+    def writelines(self, lines: Iterable[str]) -> None:
+        pass
+
+    def flush(self) -> None:
+        pass
+
+    def isatty(self) -> bool:
+        return False
+
+
+_DEVNULL = _DevNull()
 
 
 def _passthrough(arg):

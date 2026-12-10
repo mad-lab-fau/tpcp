@@ -246,7 +246,7 @@ def is_action_applied(instance: Algorithm) -> bool:
     return len(get_results(instance)) != 0
 
 
-def _check_safe_run(algorithm: AlgorithmT, old_method: Callable, *args: Any, **kwargs: Any) -> AlgorithmT:  # noqa: C901, PLR0912, PLR0915
+def _check_safe_run(algorithm: AlgorithmT, old_method: Callable, *args: Any, **kwargs: Any) -> AlgorithmT:  # noqa: C901, PLR0912
     """Run the pipeline and check that run behaved as expected."""
     if not _action_safety_checks.get():
         return (
@@ -258,29 +258,23 @@ def _check_safe_run(algorithm: AlgorithmT, old_method: Callable, *args: Any, **k
     before_mutables: list[Any] = []
     mutable_names: list[str] = []
     before_immutables: list[tuple[str, Any]] = []
-    before_keys: Any = None
+    before_keys: set[str] | None = None
     if use_fast_params:
         if not algo_cls.__dict__.get("__tpcp_validated_hidden__", False):
             _recursive_validate(algo_cls)
-        param_names = _get_param_names_tuple(algo_cls)
-        for name in param_names:
-            val = getattr(algorithm, name)
-            if _is_deeply_immutable(val):
-                before_immutables.append((name, val))
-            else:
-                mutable_names.append(name)
-                before_mutables.append(val)
-        before_mutable_hash = _fast_hash_sequence(before_mutables) if before_mutables else None
+        before_items = [(name, getattr(algorithm, name)) for name in _get_param_names_tuple(algo_cls)]
     else:
         before_paras = algorithm.get_params(deep=False)
-        for k, v in before_paras.items():
-            if _is_deeply_immutable(v):
-                before_immutables.append((k, v))
-            else:
-                mutable_names.append(k)
-                before_mutables.append(v)
         before_keys = set(before_paras)
-        before_mutable_hash = _fast_hash_sequence(before_mutables) if before_mutables else None
+        before_items = list(before_paras.items())
+
+    for name, val in before_items:
+        if _is_deeply_immutable(val):
+            before_immutables.append((name, val))
+        else:
+            mutable_names.append(name)
+            before_mutables.append(val)
+    before_mutable_hash = _fast_hash_sequence(before_mutables) if before_mutables else None
 
     # In this case the method is already bound and we do not need to pass the algo as first argument
     output: AlgorithmT = (
@@ -288,30 +282,23 @@ def _check_safe_run(algorithm: AlgorithmT, old_method: Callable, *args: Any, **k
     )
 
     modified = False
-    if use_fast_params:
+    after_paras = None if use_fast_params else algorithm.get_params(deep=False)
+    if after_paras is not None and after_paras.keys() != before_keys:
+        modified = True
+    else:
         for name, expected in before_immutables:
-            after_val = getattr(algorithm, name)
+            after_val = getattr(algorithm, name) if after_paras is None else after_paras[name]
             if after_val is not expected and not _immutable_equal(expected, after_val):
                 modified = True
                 break
         if not modified and mutable_names:
-            after_mutables = [getattr(algorithm, name) for name in mutable_names]
+            after_mutables = (
+                [getattr(algorithm, name) for name in mutable_names]
+                if after_paras is None
+                else [after_paras[name] for name in mutable_names]
+            )
             if _fast_hash_sequence(after_mutables) != before_mutable_hash:
                 modified = True
-    else:
-        after_paras = algorithm.get_params(deep=False)
-        if after_paras.keys() != before_keys:
-            modified = True
-        else:
-            for k, expected in before_immutables:
-                after_val = after_paras[k]
-                if after_val is not expected and not _immutable_equal(expected, after_val):
-                    modified = True
-                    break
-            if not modified and mutable_names:
-                after_mutables = [after_paras[k] for k in mutable_names]
-                if _fast_hash_sequence(after_mutables) != before_mutable_hash:
-                    modified = True
 
     if modified:
         raise ValueError(

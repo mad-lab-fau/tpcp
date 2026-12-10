@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import functools
-import marshal
 import pickle
 import struct
 import sys
@@ -16,8 +15,10 @@ import xxhash
 from joblib.func_inspect import get_func_code
 from joblib.hashing import Hasher, NumpyHasher
 
+from tpcp._utils._general import _DEVNULL
+
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable
 
 Pickler = pickle._Pickler
 
@@ -80,61 +81,27 @@ _TAG_NT = ord("T")
 _INT64_MIN = -(1 << 63)
 _INT64_MAX = (1 << 63) - 1
 
-# Exact primitive types serialized deterministically by marshal(version=2) without memo refs.
-_MARSHAL_SCALARS = frozenset({_NONE_TYPE, bool, int, float, complex, str, bytes})
-_MARSHAL_DUMPS = marshal.dumps
-
-
-class _DevNull:
-    """In-memory null writer avoiding repeated OS open/close syscalls for os.devnull."""
-
-    __slots__ = ()
-    encoding = "utf-8"
-
-    def write(self, s: str) -> int:
-        return len(s)
-
-    def writelines(self, lines: Iterable[str]) -> None:
-        pass
-
-    def flush(self) -> None:
-        pass
-
-    def isatty(self) -> bool:
-        return False
-
-
-_DEVNULL = _DevNull()
-
 
 class _LibTypes:
     """Cached references to optional scientific library types, invalidated only if sys.modules entries change."""
 
     __slots__ = (
-        "keras_mod",
+        "np_dtype",
         "np_generic",
         "np_memmap",
         "np_mod",
         "np_ndarray",
         "np_uint8",
-        "pd_base_masked",
-        "pd_categorical",
         "pd_df",
-        "pd_dt_arrays",
         "pd_index",
-        "pd_known_index_types",
         "pd_mod",
-        "pd_multi_index",
         "pd_na",
         "pd_nat",
         "pd_range_index",
         "pd_series",
-        "pd_string_array",
+        "pd_string_dtype",
         "tf_keras_model",
-        "tf_keras_scope",
-        "tf_keras_serialize",
         "tf_mod",
-        "tf_tensor",
         "torch_mod",
         "torch_nn_module",
         "torch_tensor",
@@ -145,29 +112,21 @@ class _LibTypes:
         self.np_ndarray = None
         self.np_memmap = None
         self.np_generic = None
+        self.np_dtype = None
         self.np_uint8 = None
         self.pd_mod = None
         self.pd_df = None
         self.pd_series = None
         self.pd_index = None
         self.pd_range_index = None
-        self.pd_multi_index = None
-        self.pd_categorical = None
+        self.pd_string_dtype = None
         self.pd_na = None
         self.pd_nat = None
-        self.pd_string_array = None
-        self.pd_base_masked: tuple[type, ...] = ()
-        self.pd_dt_arrays: tuple[type, ...] = ()
-        self.pd_known_index_types: frozenset[type] = frozenset()
         self.torch_mod = None
         self.torch_nn_module = None
         self.torch_tensor = None
         self.tf_mod = None
-        self.keras_mod = None
         self.tf_keras_model = None
-        self.tf_keras_scope = None
-        self.tf_keras_serialize = None
-        self.tf_tensor = None
 
     def refresh(self) -> None:
         modules = sys.modules
@@ -178,9 +137,10 @@ class _LibTypes:
                 self.np_ndarray = np_mod.ndarray
                 self.np_memmap = np_mod.memmap
                 self.np_generic = np_mod.generic
+                self.np_dtype = np_mod.dtype
                 self.np_uint8 = np_mod.uint8
             else:
-                self.np_ndarray = self.np_memmap = self.np_generic = self.np_uint8 = None
+                self.np_ndarray = self.np_memmap = self.np_generic = self.np_dtype = self.np_uint8 = None
 
         pd_mod = modules.get("pandas")
         if pd_mod is not self.pd_mod:
@@ -190,50 +150,12 @@ class _LibTypes:
                 self.pd_series = pd_mod.Series
                 self.pd_index = pd_mod.Index
                 self.pd_range_index = pd_mod.RangeIndex
-                self.pd_multi_index = pd_mod.MultiIndex
-                self.pd_categorical = pd_mod.Categorical
+                self.pd_string_dtype = pd_mod.StringDtype
                 self.pd_na = pd_mod.NA
                 self.pd_nat = pd_mod.NaT
-                pd_arrays = pd_mod.arrays
-                self.pd_string_array = getattr(pd_arrays, "StringArray", None)
-                self.pd_base_masked = tuple(
-                    cls
-                    for cls in (
-                        getattr(pd_arrays, "IntegerArray", None),
-                        getattr(pd_arrays, "FloatingArray", None),
-                        getattr(pd_arrays, "BooleanArray", None),
-                    )
-                    if cls is not None
-                )
-                self.pd_dt_arrays = tuple(
-                    cls
-                    for cls in (
-                        getattr(pd_arrays, "DatetimeArray", None),
-                        getattr(pd_arrays, "TimedeltaArray", None),
-                        getattr(pd_arrays, "PeriodArray", None),
-                    )
-                    if cls is not None
-                )
-                self.pd_known_index_types = frozenset(
-                    cls
-                    for cls in (
-                        self.pd_index,
-                        self.pd_range_index,
-                        self.pd_multi_index,
-                        getattr(pd_mod, "DatetimeIndex", None),
-                        getattr(pd_mod, "TimedeltaIndex", None),
-                        getattr(pd_mod, "CategoricalIndex", None),
-                        getattr(pd_mod, "PeriodIndex", None),
-                        getattr(pd_mod, "IntervalIndex", None),
-                    )
-                    if cls is not None
-                )
             else:
-                self.pd_df = self.pd_series = self.pd_index = self.pd_range_index = self.pd_multi_index = None
-                self.pd_categorical = self.pd_na = self.pd_nat = self.pd_string_array = None
-                self.pd_base_masked = ()
-                self.pd_dt_arrays = ()
-                self.pd_known_index_types = frozenset()
+                self.pd_df = self.pd_series = self.pd_index = self.pd_range_index = None
+                self.pd_string_dtype = self.pd_na = self.pd_nat = None
 
         torch_mod = modules.get("torch")
         if torch_mod is not self.torch_mod:
@@ -245,32 +167,9 @@ class _LibTypes:
                 self.torch_nn_module = self.torch_tensor = None
 
         tf_mod = modules.get("tensorflow")
-        keras_mod = modules.get("keras")
-        if tf_mod is not self.tf_mod or keras_mod is not self.keras_mod:
-            self._refresh_tf_keras(tf_mod, keras_mod)
-
-    def _refresh_tf_keras(self, tf_mod: Any, keras_mod: Any) -> None:
-        self.tf_mod = tf_mod
-        self.keras_mod = keras_mod
-        self.tf_tensor = getattr(tf_mod, "Tensor", None) if tf_mod is not None else None
-        effective_keras = getattr(tf_mod, "keras", None) if tf_mod is not None else keras_mod
-        self.tf_keras_model = getattr(effective_keras, "Model", None) if effective_keras is not None else None
-        self.tf_keras_scope = None
-        self.tf_keras_serialize = None
-        if tf_mod is not None:
-            try:
-                from tensorflow.python.keras.utils.generic_utils import (
-                    SharedObjectSavingScope,
-                    serialize_keras_object,
-                )
-
-                self.tf_keras_scope = SharedObjectSavingScope
-                self.tf_keras_serialize = serialize_keras_object
-            except ImportError:
-                pass
-        if self.tf_keras_serialize is None and keras_mod is not None:
-            saving = getattr(keras_mod, "saving", None)
-            self.tf_keras_serialize = getattr(saving, "serialize_keras_object", None)
+        if tf_mod is not self.tf_mod:
+            self.tf_mod = tf_mod
+            self.tf_keras_model = getattr(getattr(tf_mod, "keras", None), "Model", None) if tf_mod is not None else None
 
 
 _LIB = _LibTypes()
@@ -436,7 +335,7 @@ def _hash_class(cls: type, hasher: Any, update: Any, active: set[int], coerce_mm
         active.remove(cls_id)
 
 
-def _hash_dict(  # noqa: C901, PLR0912
+def _hash_dict(
     d: dict[Any, Any], hasher: Any, update: Any, active: set[int], coerce_mmap: bool, lib: _LibTypes
 ) -> None:
     n = len(d)
@@ -465,29 +364,9 @@ def _hash_dict(  # noqa: C901, PLR0912
                     _hash_obj(k, hasher, update, active, coerce_mmap, lib)
                     _hash_obj(v, hasher, update, active, coerce_mmap, lib)
             else:
-                if type(keys[0]) is str:
-                    try:
-                        # In Python 3, str cannot be ordered against other built-in types, so all keys are str
-                        # (and marshal rejects str subclasses with ValueError).
-                        update(b"MK")
-                        update(_MARSHAL_DUMPS(keys, 2))
-                    except ValueError:
-                        for k in keys:
-                            _hash_obj(k, hasher, update, active, coerce_mmap, lib)
-                            _hash_obj(d[k], hasher, update, active, coerce_mmap, lib)
-                    else:
-                        values = [d[k] for k in keys]
-                        if all(type(v) in _MARSHAL_SCALARS for v in values):
-                            update(b"MV")
-                            update(_MARSHAL_DUMPS(values, 2))
-                        else:
-                            update(b"DV")
-                            for v in values:
-                                _hash_obj(v, hasher, update, active, coerce_mmap, lib)
-                else:
-                    for k in keys:
-                        _hash_obj(k, hasher, update, active, coerce_mmap, lib)
-                        _hash_obj(d[k], hasher, update, active, coerce_mmap, lib)
+                for k in keys:
+                    _hash_obj(k, hasher, update, active, coerce_mmap, lib)
+                    _hash_obj(d[k], hasher, update, active, coerce_mmap, lib)
         update(b"}")
     finally:
         active.remove(d_id)
@@ -514,45 +393,14 @@ def _is_pure_python_state_type(cls: type) -> bool:
     return False
 
 
-def _hash_numpy_dtype(
-    dtype: Any, hasher: Any, update: Any, active: set[int], coerce_mmap: bool, lib: _LibTypes
-) -> None:
-    """Hash a NumPy dtype completely, including metadata, structured/overlapping fields, and subarray dtypes."""
-    meta = dtype.metadata
-    if dtype.names is None and dtype.subdtype is None:
+def _hash_numpy_dtype(dtype: Any, hasher: Any, update: Any, coerce_mmap: bool, lib: _LibTypes) -> None:
+    """Hash a plain NumPy dtype directly; delegate structured/subarray/metadata dtypes to pickle fallback."""
+    if dtype.names is None and dtype.subdtype is None and dtype.metadata is None:
         _hash_str(dtype.str, update)
-        if meta is None:
-            update(b"M0")
-        else:
-            update(b"M1")
-            _hash_dict(dict(meta), hasher, update, active, coerce_mmap, lib)
-        return
-    if dtype.subdtype is not None:
-        sub_dt, sub_shape = dtype.subdtype
-        update(b"DSUB")
-        _hash_numpy_dtype(sub_dt, hasher, update, active, coerce_mmap, lib)
-        update(_PACK_Q(len(sub_shape)))
-        for dim in sub_shape:
-            update(_PACK_Q(dim))
-    else:
-        update(b"DSTR")
-        update(_PACK_BQQ(1 if dtype.isalignedstruct else 0, dtype.itemsize, len(dtype.names)))
-        fields = dtype.fields
-        for name in dtype.names:
-            _hash_str(name, update)
-            entry = fields[name]
-            update(_PACK_Q(entry[1]))
-            if len(entry) == 3:
-                update(b"T1")
-                _hash_obj(entry[2], hasher, update, active, coerce_mmap, lib)
-            else:
-                update(b"T0")
-            _hash_numpy_dtype(entry[0], hasher, update, active, coerce_mmap, lib)
-    if meta is None:
         update(b"M0")
-    else:
-        update(b"M1")
-        _hash_dict(dict(meta), hasher, update, active, coerce_mmap, lib)
+        return
+    update(b"DX")
+    _pickle_fallback(dtype, hasher, coerce_mmap, lib)
 
 
 def _hash_numpy_array(  # noqa: C901, PLR0912
@@ -572,7 +420,7 @@ def _hash_numpy_array(  # noqa: C901, PLR0912
     else:
         update(b"NP")
     dtype = arr.dtype
-    _hash_numpy_dtype(dtype, hasher, update, active, coerce_mmap, lib)
+    _hash_numpy_dtype(dtype, hasher, update, coerce_mmap, lib)
     shape = arr.shape
     ndim = len(shape)
     if ndim == 1:
@@ -599,13 +447,13 @@ def _hash_numpy_array(  # noqa: C901, PLR0912
             raise ValueError(_SELF_REF_ERROR)
         active.add(arr_id)
         try:
-            items = arr.ravel(order="C").tolist()
-            if all(type(item) in _MARSHAL_SCALARS for item in items):
-                update(b"OM")
-                update(_MARSHAL_DUMPS(items, 2))
-            else:
-                update(b"O")
-                for item in items:
+            update(b"O")
+            for item in arr.ravel(order="C").tolist():
+                if type(item) is str:
+                    b = item.encode("utf-8", "surrogatepass")
+                    update(_PACK_BQ(_TAG_STR, len(b)))
+                    update(b)
+                else:
                     _hash_obj(item, hasher, update, active, coerce_mmap, lib)
         finally:
             active.remove(arr_id)
@@ -614,49 +462,17 @@ def _hash_numpy_array(  # noqa: C901, PLR0912
         update(c_arr.reshape(-1).view(lib.np_uint8))
 
 
-def _hash_pd_array(arr: Any, hasher: Any, update: Any, active: set[int], coerce_mmap: bool, lib: _LibTypes) -> None:
-    t_arr = type(arr)
-    if t_arr is lib.np_ndarray:
-        _hash_numpy_array(arr, hasher, update, active, coerce_mmap, lib, include_strides=False)
+def _hash_pd_series_values(
+    series: Any, hasher: Any, update: Any, active: set[int], coerce_mmap: bool, lib: _LibTypes
+) -> None:
+    """Hash a pandas Series' values using public APIs for NumPy/StringDtype columns, else pickle fallback."""
+    dtype = series.dtype
+    if isinstance(dtype, (lib.np_dtype, lib.pd_string_dtype)):
+        update(b"PV")
+        _hash_str(str(dtype), update)
+        _hash_numpy_array(series.to_numpy(), hasher, update, active, coerce_mmap, lib, include_strides=False)
         return
-    if lib.pd_string_array is not None and isinstance(arr, lib.pd_string_array) and hasattr(arr, "_ndarray"):
-        update(b"PSA")
-        _hash_str(str(arr.dtype), update)
-        raw = arr._ndarray
-        if raw.dtype.hasobject:
-            items = raw.tolist()
-            try:
-                # StringArray elements are str, float('nan'), None, or pd.NA (no dicts/sets).
-                update(b"SM")
-                update(_MARSHAL_DUMPS(items, 2))
-            except ValueError:
-                update(b"SO")
-                for item in items:
-                    _hash_obj(item, hasher, update, active, coerce_mmap, lib)
-        else:
-            _hash_numpy_array(raw, hasher, update, active, coerce_mmap, lib, include_strides=False)
-        return
-    if lib.pd_categorical is not None and isinstance(arr, lib.pd_categorical):
-        update(b"PCAT")
-        update(b"T" if arr.ordered else b"F")
-        _hash_pd_index(arr.categories, hasher, update, active, coerce_mmap, lib)
-        _hash_numpy_array(arr.codes, hasher, update, active, coerce_mmap, lib, include_strides=False)
-        return
-    if lib.pd_base_masked and isinstance(arr, lib.pd_base_masked):
-        update(b"PMASK")
-        _hash_str(str(arr.dtype), update)
-        mask = arr._mask
-        data = lib.np_mod.where(mask, 0, arr._data) if mask.any() else arr._data
-        _hash_numpy_array(data, hasher, update, active, coerce_mmap, lib, include_strides=False)
-        _hash_numpy_array(mask, hasher, update, active, coerce_mmap, lib, include_strides=False)
-        return
-    if lib.pd_dt_arrays and isinstance(arr, lib.pd_dt_arrays) and hasattr(arr, "_ndarray"):
-        update(b"PDT")
-        _hash_str(str(arr.dtype), update)
-        _hash_obj(getattr(arr, "freq", None), hasher, update, active, coerce_mmap, lib)
-        _hash_numpy_array(arr._ndarray, hasher, update, active, coerce_mmap, lib, include_strides=False)
-        return
-    _pickle_fallback(arr, hasher, coerce_mmap, lib)
+    _pickle_fallback(series, hasher, coerce_mmap, lib)
 
 
 def _hash_pd_index(idx: Any, hasher: Any, update: Any, active: set[int], coerce_mmap: bool, lib: _LibTypes) -> None:
@@ -668,22 +484,14 @@ def _hash_pd_index(idx: Any, hasher: Any, update: Any, active: set[int], coerce_
         _hash_obj(idx.step, hasher, update, active, coerce_mmap, lib)
         _hash_obj(idx.name, hasher, update, active, coerce_mmap, lib)
         return
-    if t_idx is lib.pd_multi_index:
-        update(b"PMI")
-        _hash_obj(tuple(idx.names), hasher, update, active, coerce_mmap, lib)
-        update(_PACK_Q(idx.nlevels))
-        for lvl in idx.levels:
-            _hash_pd_index(lvl, hasher, update, active, coerce_mmap, lib)
-        for code in idx.codes:
-            _hash_numpy_array(code, hasher, update, active, coerce_mmap, lib)
-        return
-    if t_idx in lib.pd_known_index_types:
-        update(b"PIX")
-        _hash_str(t_idx.__qualname__, update)
-        _hash_obj(idx.name, hasher, update, active, coerce_mmap, lib)
-        update(_PACK_Q(len(idx)))
-        _hash_pd_array(idx._values, hasher, update, active, coerce_mmap, lib)
-        return
+    if t_idx is lib.pd_index:
+        dtype = idx.dtype
+        if isinstance(dtype, (lib.np_dtype, lib.pd_string_dtype)):
+            update(b"PIX")
+            _hash_str(str(dtype), update)
+            _hash_obj(idx.name, hasher, update, active, coerce_mmap, lib)
+            _hash_numpy_array(idx.to_numpy(), hasher, update, active, coerce_mmap, lib, include_strides=False)
+            return
     _pickle_fallback(idx, hasher, coerce_mmap, lib)
 
 
@@ -729,10 +537,6 @@ def _hash_obj(  # noqa: C901, PLR0911, PLR0912, PLR0915
         if n == 0:
             update(b"[0]")
             return
-        if n >= 4 and all(type(x) in _MARSHAL_SCALARS for x in val):
-            update(b"[M")
-            update(_MARSHAL_DUMPS(val, 2))
-            return
         val_id = id(val)
         if val_id in active:
             raise ValueError(_SELF_REF_ERROR)
@@ -749,10 +553,6 @@ def _hash_obj(  # noqa: C901, PLR0911, PLR0912, PLR0915
         n = len(val)
         if n == 0:
             update(b"(0)")
-            return
-        if n >= 4 and all(type(x) in _MARSHAL_SCALARS for x in val):
-            update(b"(M")
-            update(_MARSHAL_DUMPS(val, 2))
             return
         val_id = id(val)
         if val_id in active:
@@ -780,14 +580,14 @@ def _hash_obj(  # noqa: C901, PLR0911, PLR0912, PLR0915
             _hash_str(t.__module__, update)
             _hash_str(t.__qualname__, update)
             dtype = val.dtype
-            _hash_numpy_dtype(dtype, hasher, update, active, coerce_mmap, lib)
+            _hash_numpy_dtype(dtype, hasher, update, coerce_mmap, lib)
             if dtype.hasobject:
                 _hash_obj(val.item(), hasher, update, active, coerce_mmap, lib)
             else:
                 update(val.tobytes())
             return
 
-    # 4. Pandas DataFrame / Series / Index / NA / NaT
+    # 4. Pandas DataFrame / Series / Index / NA / NaT (public APIs only; fallback for ExtensionArrays/complex Indexes)
     if lib.pd_mod is not None:
         if t is lib.pd_df:
             val_id = id(val)
@@ -801,8 +601,8 @@ def _hash_obj(  # noqa: C901, PLR0911, PLR0912, PLR0915
                 _hash_pd_index(val.index, hasher, update, active, coerce_mmap, lib)
                 _hash_pd_index(val.columns, hasher, update, active, coerce_mmap, lib)
                 _hash_dict(val.attrs, hasher, update, active, coerce_mmap, lib)
-                for col_arr in val._iter_column_arrays():
-                    _hash_pd_array(col_arr, hasher, update, active, coerce_mmap, lib)
+                for _, s in val.items():
+                    _hash_pd_series_values(s, hasher, update, active, coerce_mmap, lib)
             finally:
                 active.remove(val_id)
             return
@@ -817,11 +617,11 @@ def _hash_obj(  # noqa: C901, PLR0911, PLR0912, PLR0915
                 _hash_obj(val.name, hasher, update, active, coerce_mmap, lib)
                 _hash_pd_index(val.index, hasher, update, active, coerce_mmap, lib)
                 _hash_dict(val.attrs, hasher, update, active, coerce_mmap, lib)
-                _hash_pd_array(val._values, hasher, update, active, coerce_mmap, lib)
+                _hash_pd_series_values(val, hasher, update, active, coerce_mmap, lib)
             finally:
                 active.remove(val_id)
             return
-        if t in lib.pd_known_index_types:
+        if t is lib.pd_range_index or t is lib.pd_index:
             _hash_pd_index(val, hasher, update, active, coerce_mmap, lib)
             return
         if val is lib.pd_na:
@@ -960,46 +760,8 @@ def _hash_obj(  # noqa: C901, PLR0911, PLR0912, PLR0915
         update(b"TT")
         _hash_numpy_array(val.detach().cpu().numpy(), hasher, update, active, coerce_mmap, lib)
         return
-    if lib.tf_keras_model is not None and isinstance(val, lib.tf_keras_model) and lib.tf_keras_serialize is not None:
-        update(b"TF")
-        if lib.tf_keras_scope is not None:
-            with lib.tf_keras_scope():
-                serialized_cfg = lib.tf_keras_serialize(val)
-        else:
-            serialized_cfg = lib.tf_keras_serialize(val)
-        _hash_str(t.__name__, update)
-        _hash_obj(serialized_cfg, hasher, update, active, coerce_mmap, lib)
-        weights = getattr(val, "weights", None)
-        if weights is not None:
-            update(_PACK_BQ(_TAG_LIST, len(weights)))
-            for w in weights:
-                raw_w = getattr(w, "value", w)
-                if hasattr(raw_w, "read_value"):
-                    raw_w = raw_w.read_value()
-                arr = None
-                if hasattr(raw_w, "_numpy"):
-                    try:
-                        arr = raw_w._numpy()
-                    except Exception:  # noqa: BLE001
-                        arr = None
-                if arr is None:
-                    arr = w.numpy()
-                _hash_numpy_array(arr, hasher, update, active, coerce_mmap, lib, include_strides=False)
-            update(b"]")
-        else:
-            _hash_obj(val.get_weights(), hasher, update, active, coerce_mmap, lib)
-        return
-    if lib.tf_tensor is not None and isinstance(val, lib.tf_tensor):
-        update(b"TFT")
-        arr = None
-        if hasattr(val, "_numpy"):
-            try:
-                arr = val._numpy()
-            except Exception:  # noqa: BLE001
-                arr = None
-        if arr is None:
-            arr = val.numpy()
-        _hash_numpy_array(arr, hasher, update, active, coerce_mmap, lib, include_strides=False)
+    if lib.tf_keras_model is not None and isinstance(val, lib.tf_keras_model):
+        _pickle_fallback(val, hasher, coerce_mmap, lib)
         return
 
     # 8. General objects (BaseTpcpObject, sklearn BaseEstimator, dataclasses, custom classes, Cython objects, etc.)
