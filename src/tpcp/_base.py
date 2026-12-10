@@ -6,18 +6,16 @@ In basically all cases, you do not need them.
 
 from __future__ import annotations
 
-import contextlib
 import copy
 import dataclasses
 import inspect
 import io
-import os
 import sys
+import types
 import warnings
 from collections import defaultdict
 from functools import wraps
 from itertools import islice
-from pathlib import Path
 from reprlib import Repr
 from textwrap import TextWrapper
 from types import MethodWrapperType
@@ -226,19 +224,86 @@ NOTHING = _Nothing()
 Sentinel to indicate the lack of a value when ``None`` is ambiguous.
 """
 
+_SENTINEL = object()
+
+
+class _DevNull:
+    """In-memory null writer avoiding repeated OS open/close syscalls for os.devnull."""
+
+    __slots__ = ()
+    encoding = "utf-8"
+
+    def write(self, s: str) -> int:
+        return len(s)
+
+    def writelines(self, lines: Iterable[str]) -> None:
+        pass
+
+    def flush(self) -> None:
+        pass
+
+    def isatty(self) -> bool:
+        return False
+
+
+_DEVNULL = _DevNull()
+
+_IMMUTABLE_ATOMIC_TYPES = frozenset(
+    {
+        type(None),
+        bool,
+        int,
+        float,
+        complex,
+        str,
+        bytes,
+        type,
+        types.FunctionType,
+        types.BuiltinFunctionType,
+        types.BuiltinMethodType,
+        range,
+        type(Ellipsis),
+        type(NotImplemented),
+        _Nothing,
+    }
+)
+
+
+def _get_init_meta(cls: type[_BaseTpcpObject]) -> tuple[dict[str, inspect.Parameter], tuple[str, ...], bool]:
+    """Return cached (defaults_dict, sorted_param_names, has_var_positional) for ``cls.__init__``."""
+    init = cls.__init__
+    sig_attr = getattr(init, "__signature__", None)
+    cache = cls.__dict__.get("__tpcp_init_meta_cache__")
+    if cache is not None and cache[0] is init and cache[1] is sig_attr:
+        return cache[2], cache[3], cache[4]
+
+    if init is object.__init__ or isinstance(init, MethodWrapperType):
+        defaults: dict[str, inspect.Parameter] = {}
+        param_names: tuple[str, ...] = ()
+        has_var_pos = False
+    else:
+        init_signature = inspect.signature(init)
+        defaults = {k: p for k, p in init_signature.parameters.items() if p.name != "self" and p.kind != p.VAR_KEYWORD}
+        has_var_pos = any(p.kind == p.VAR_POSITIONAL for p in defaults.values())
+        param_names = tuple(sorted(defaults))
+
+    cls.__tpcp_init_meta_cache__ = (init, sig_attr, defaults, param_names, has_var_pos)
+    return defaults, param_names, has_var_pos
+
 
 def _get_init_defaults(cls: type[_BaseTpcpObject]) -> dict[str, inspect.Parameter]:
-    # fetch the constructor or the original constructor before deprecation wrapping if any
-    init = cls.__init__
-    if init is object.__init__ or isinstance(init, MethodWrapperType):
-        # No explicit constructor to introspect
-        return {}
-
-    # introspect the constructor arguments to find the model parameters to represent
-    init_signature = inspect.signature(init)
-    # Consider the constructor parameters excluding 'self'
-    defaults = {k: p for k, p in init_signature.parameters.items() if p.name != "self" and p.kind != p.VAR_KEYWORD}
+    defaults, _, _ = _get_init_meta(cls)
     return defaults
+
+
+def _get_param_names_tuple(cls: type[_BaseTpcpObject]) -> tuple[str, ...]:
+    _, param_names, has_var_pos = _get_init_meta(cls)
+    if has_var_pos:
+        raise RuntimeError(
+            "tpcp algorithms and pipelines should always specify their parameters in the signature of their "
+            f"__init__ (no varargs). {cls} doesn't follow this convention."
+        )
+    return param_names
 
 
 _init_implementation_hint = (
@@ -266,7 +331,21 @@ def _is_latest_init_in_mro(cls, instance):
     return first_with_init is cls
 
 
-def _replace_defaults_wrapper(
+def _raise_init_param_error(cls: type[_BaseTpcpObject], param_name: str, set_value: Any) -> None:
+    if set_value is _SENTINEL:
+        raise RuntimeError(
+            f"The class `{cls.__name__}`  did not set the parameter `{param_name}` in its init.\n\n"
+            f"{_init_implementation_hint}"
+        )
+    raise RuntimeError(
+        f"The class `{cls.__name__}` or one of its parent classes modified the parameter `{param_name}` in its "
+        "init. "
+        f"The value available as {cls.__name__}.{param_name} is not identical to the value passed to the init with "
+        f"the same name.\n\n{_init_implementation_hint}"
+    )
+
+
+def _replace_defaults_wrapper(  # noqa: C901, PLR0915
     cls: type[_BaseTpcpObjectT], old_init: Callable[Concatenate[_BaseTpcpObjectT, P], T]
 ) -> Callable[Concatenate[_BaseTpcpObjectT, P], T]:
     """Decorate an init to create new instances of mutable defaults.
@@ -274,53 +353,90 @@ def _replace_defaults_wrapper(
     This should only be used in combination with `default` and will be applied as part of `__init_subclass`.
     Direct usage of this decorator should not be required.
     """
-    # We get the params of the old inits here and not at runtime to avoid issues when the class is subclassed and
-    # super().__init__ is called before all parameters of the child object are set.
-    # This way, the param checks only concern the parameters of the current class.
-    params = get_param_names(cls)
-    defaults = {k: v.default for k, v in _get_init_defaults(cls).items()}
+    # Validate no *args and precompute signature parameter binding layout once at class definition time.
+    _get_param_names_tuple(cls)
+    init_defaults = _get_init_defaults(cls)
+
+    pos_only_params: list[tuple[str, Any]] = []
+    pos_or_kw_params: list[tuple[str, Any]] = []
+    kw_only_params: list[tuple[str, Any]] = []
+    for name, param in init_defaults.items():
+        kind = param.kind
+        if kind == inspect.Parameter.POSITIONAL_ONLY:
+            pos_only_params.append((name, param.default))
+        elif kind == inspect.Parameter.POSITIONAL_OR_KEYWORD:
+            pos_or_kw_params.append((name, param.default))
+        elif kind == inspect.Parameter.KEYWORD_ONLY:
+            kw_only_params.append((name, param.default))
+
+    pos_params = tuple(pos_only_params + pos_or_kw_params)
+    n_pos_only = len(pos_only_params)
+    n_pos_params = len(pos_params)
+    kw_only_tuple = tuple(kw_only_params)
+    all_kw_params = tuple(pos_or_kw_params + kw_only_params)
+    no_pos_only = n_pos_only == 0
+    sentinel = _SENTINEL
+    base_factory_cls = BaseFactory
 
     @wraps(old_init)
-    def new_init(self: _BaseTpcpObjectT, *args: P.args, **kwargs: P.kwargs) -> None:
-        # call the old init.
+    def new_init(self: _BaseTpcpObjectT, *args: P.args, **kwargs: P.kwargs) -> None:  # noqa: C901, PLR0912
+        # Call the old init first; Python validates argument counts/names/duplicates for us.
         old_init(self, *args, **kwargs)
-        # We check if we have been run via super or if the init was called directly.
-        # This is required, as we can perform all the checks that follow only after the full "callstacK" of inits
-        # has been run.
-        # This means, we only want to run the checks, if the init was called directly, i.e. not via super.
-        if not _is_latest_init_in_mro(cls, self):
+        # Only run checks once the outermost __init__ in the MRO finishes.
+        inst_cls = type(self)
+        if (
+            inst_cls is not cls
+            and inst_cls.__init__ is not new_init
+            and ("__init__" in inst_cls.__dict__ or not _is_latest_init_in_mro(cls, self))
+        ):
             return
 
-        # After the old init ran, we can check that the parameters have been set correctly.
-        # Tpcp classes should not modify any parameters in their init and set them to exactly the values using
-        # attributes with the same name.
-        # We get all params passed to the init, by manually binding them to the signature of the old init.
-        # We check that all parameters are set and the values are identical
-        #
-        # At the same time, we check if any parameter is wrapped by a base factory.
-        # And replace the value accordingly.
-        # This is handled by the factory `get_value` method.
-        passed_params = {**defaults, **inspect.signature(old_init).bind(self, *args, **kwargs).arguments}
-        # We use a unique object to check if the value was set. We can not use NOTHING here, as
-        # NOTHING can be a valid input parameter value.
-        sentinel = object()
-        for p in params:
-            passed_value = passed_params[p]
-            set_value = getattr(self, p, sentinel)
-            if set_value is sentinel:
-                raise RuntimeError(
-                    f"The class `{cls.__name__}`  did not set the parameter `{p}` in its init.\n\n"
-                    f"{_init_implementation_hint}"
-                )
+        if not args and no_pos_only:
+            for name, default in all_kw_params:
+                passed_value = kwargs.get(name, default)
+                set_value = getattr(self, name, sentinel)
+                if set_value is not passed_value:
+                    _raise_init_param_error(cls, name, set_value)
+                if isinstance(set_value, base_factory_cls):
+                    setattr(self, name, set_value.get_value())
+            return
+
+        n_args = len(args)
+        for i in range(n_args):
+            name = pos_params[i][0]
+            passed_value = args[i]
+            set_value = getattr(self, name, sentinel)
             if set_value is not passed_value:
-                raise RuntimeError(
-                    f"The class `{cls.__name__}` or one of its parent classes modified the parameter `{p}` in its "
-                    "init. "
-                    f"The value available as {cls.__name__}.{p} is not identical to the value passed to the init with "
-                    f"the same name.\n\n{_init_implementation_hint}"
-                )
-            if isinstance(set_value, BaseFactory):
-                setattr(self, p, set_value.get_value())
+                _raise_init_param_error(cls, name, set_value)
+            if isinstance(set_value, base_factory_cls):
+                setattr(self, name, set_value.get_value())
+
+        if n_args < n_pos_only:
+            for i in range(n_args, n_pos_only):
+                name, passed_value = pos_params[i]
+                set_value = getattr(self, name, sentinel)
+                if set_value is not passed_value:
+                    _raise_init_param_error(cls, name, set_value)
+                if isinstance(set_value, base_factory_cls):
+                    setattr(self, name, set_value.get_value())
+
+        rem_start = n_args if n_args > n_pos_only else n_pos_only
+        for i in range(rem_start, n_pos_params):
+            name, default = pos_params[i]
+            passed_value = kwargs.get(name, default)
+            set_value = getattr(self, name, sentinel)
+            if set_value is not passed_value:
+                _raise_init_param_error(cls, name, set_value)
+            if isinstance(set_value, base_factory_cls):
+                setattr(self, name, set_value.get_value())
+
+        for name, default in kw_only_tuple:
+            passed_value = kwargs.get(name, default)
+            set_value = getattr(self, name, sentinel)
+            if set_value is not passed_value:
+                _raise_init_param_error(cls, name, set_value)
+            if isinstance(set_value, base_factory_cls):
+                setattr(self, name, set_value.get_value())
 
     # This is just for introspection, in case we want to know if we have a modified init.
     new_init.__tpcp_wrapped__ = True
@@ -665,16 +781,17 @@ def _assert_is_allowed_composite_value(val, parent_key: str, iteration: int):
 
 
 def _recursive_validate(cls: type[_BaseTpcpObject]):
-    if not _get_tpcp_validated(cls):
-        _validate_parameter(cls)
-        _validate_all_parent_parameters_implemented(cls)
-        cls.__custom_tpcp_validation__()
+    if cls.__dict__.get("__tpcp_validated_hidden__", False):
+        return
+    _validate_parameter(cls)
+    _validate_all_parent_parameters_implemented(cls)
+    cls.__custom_tpcp_validation__()
 
-        _set_tpcp_validated(cls, True)
+    cls.__tpcp_validated_hidden__ = True
 
-        for base in cls.__bases__:
-            if issubclass(base, _BaseTpcpObject):
-                _recursive_validate(base)
+    for base in cls.__bases__:
+        if issubclass(base, _BaseTpcpObject):
+            _recursive_validate(base)
 
 
 def _get_params(instance: _BaseTpcpObject, deep: bool = True) -> dict[str, Any]:
@@ -682,32 +799,40 @@ def _get_params(instance: _BaseTpcpObject, deep: bool = True) -> dict[str, Any]:
     # To allow for all strange modifications of the class, we run the validation, when we actually need the parameters.
     # This usually required a call to `get_params`.
     # Hence, we run the validation here.
-    # To avoid running this validation on every get_params call, we use `__tpcp_validated__` to make sure it runs only
-    # once per class.
-    # We actually run this validation recusively for all base classes, in case `get_params` is never called on the base
+    # To avoid running this validation on every get_params call, we use `__tpcp_validated_hidden__` to make sure it runs
+    # only once per class.
+    # We actually run this validation recursively for all base classes, in case `get_params` is never called on the base
     # directly.
-    _recursive_validate(type(instance))
+    cls = type(instance)
+    if not cls.__dict__.get("__tpcp_validated_hidden__", False):
+        _recursive_validate(cls)
 
-    valid_fields = get_param_names(type(instance))
+    valid_fields = _get_param_names_tuple(cls)
+    if not deep:
+        return {key: getattr(instance, key) for key in valid_fields}
+
     comp_fields = getattr(instance, "_composite_params", ())
     out: dict[str, Any] = {}
     for key in valid_fields:
         value = getattr(instance, key)
-        if deep:
-            if value is not None and comp_fields and key in comp_fields:
-                # Here we handle composite field (i.e. fields that contain sequences of (name, tpcp_obj_instance)
-                # tuples.
-                # We basically flatten the list by storing the instance under the name `{key}__{name}` and then add
-                # all the nested parameters
-                for i, v in enumerate(value):
-                    _assert_is_allowed_composite_value(v, key, i)
-                    name, obj = v
-                    nested_key = f"{key}__{name}"
-                    out[nested_key] = obj
-                    if deep:
-                        out.update(**_get_deep_params(obj, nested_key))
-            else:
-                out.update(**_get_deep_params(value, key))
+        if value is not None and comp_fields and key in comp_fields:
+            # Here we handle composite field (i.e. fields that contain sequences of (name, tpcp_obj_instance)
+            # tuples.
+            # We basically flatten the list by storing the instance under the name `{key}__{name}` and then add
+            # all the nested parameters
+            for i, v in enumerate(value):
+                _assert_is_allowed_composite_value(v, key, i)
+                name, obj = v
+                nested_key = f"{key}__{name}"
+                out[nested_key] = obj
+                if type(obj) not in _IMMUTABLE_ATOMIC_TYPES and hasattr(obj, "get_params"):
+                    prefix = nested_key + "__"
+                    for k, val in obj.get_params(deep=True).items():
+                        out[prefix + k] = val
+        elif type(value) not in _IMMUTABLE_ATOMIC_TYPES and hasattr(value, "get_params"):
+            prefix = key + "__"
+            for k, val in value.get_params(deep=True).items():
+                out[prefix + k] = val
         out[key] = value
     return out
 
@@ -753,8 +878,7 @@ def _set_params(instance: BaseTpcpObjectT, **params: Any) -> BaseTpcpObjectT:
     # Basically copied from sklearn
     if not params:
         return instance
-    valid_params = instance.get_params(deep=True)
-    comp_fields = getattr(instance, "_composite_params", ())
+    valid_params = instance.get_params(deep=False)
 
     nested_params: defaultdict[str, Any] = defaultdict(dict)  # grouped by prefix
     for key, value in params.items():
@@ -768,11 +892,13 @@ def _set_params(instance: BaseTpcpObjectT, **params: Any) -> BaseTpcpObjectT:
             setattr(instance, key, value)
             valid_params[key] = value
 
-    for key, sub_params in nested_params.items():
-        if key in comp_fields:
-            _set_comp_field(instance, key, sub_params)
-        else:
-            valid_params[key].set_params(**sub_params)
+    if nested_params:
+        comp_fields = getattr(instance, "_composite_params", ())
+        for key, sub_params in nested_params.items():
+            if key in comp_fields:
+                _set_comp_field(instance, key, sub_params)
+            else:
+                valid_params[key].set_params(**sub_params)
     return instance
 
 
@@ -793,15 +919,7 @@ def get_param_names(obj: type[_BaseTpcpObject] | _BaseTpcpObject) -> list[str]:
 
     """
     cls = obj if isinstance(obj, type) else type(obj)
-    parameters = list(_get_init_defaults(cls).values())
-    for p in parameters:
-        if p.kind == p.VAR_POSITIONAL:
-            raise RuntimeError(
-                "tpcp algorithms and pipelines should always specify their parameters in the signature of their "
-                f"__init__ (no varargs). {cls} doesn't follow this convention."
-            )
-    # Extract and sort argument names excluding 'self'
-    return sorted([p.name for p in parameters])
+    return list(_get_param_names_tuple(cls))
 
 
 def _get_annotated_fields_of_type(
@@ -932,6 +1050,49 @@ def _is_builtin_class_instance(obj: Any) -> bool:
     return type(obj).__module__ == "builtins"
 
 
+def _clone_non_tpcp(obj: Any) -> Any:  # noqa: PLR0911
+    """Clone a non-BaseTpcpObject leaf value, preserving deep-copy semantics."""
+    obj_type = type(obj)
+    if obj_type in _IMMUTABLE_ATOMIC_TYPES:
+        return obj
+    if obj_type is np.ndarray:
+        if not obj.dtype.hasobject:
+            return obj.copy(order="K")
+    elif obj_type is pd.DataFrame or obj_type is pd.Series or isinstance(obj, pd.Index):
+        return obj.copy(deep=True)
+    elif isinstance(obj, np.generic):
+        return obj
+
+    # Delay optional torch/tensorflow checks via sys.modules to avoid expensive imports.
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        nn_mod = getattr(torch_mod, "nn", None)
+        if nn_mod is not None and isinstance(obj, nn_mod.Module):
+            # https://github.com/pytorch/tutorials/issues/2177
+            buffer = io.BytesIO()
+            torch_mod.save(obj, buffer)
+            buffer.seek(0)
+            model = torch_mod.load(buffer, weights_only=False)
+            buffer.close()
+            return model
+
+    tf_mod = sys.modules.get("tensorflow")
+    if tf_mod is not None:
+        keras_mod = getattr(tf_mod, "keras", None)
+        if keras_mod is not None and isinstance(obj, keras_mod.Model):
+            model_copy = keras_mod.models.clone_model(obj)
+            model_copy.set_weights(obj.get_weights())
+            return model_copy
+
+    # Some libraries print to stdout during deepcopy; redirect to an in-memory null stream.
+    old_stdout = sys.stdout
+    sys.stdout = _DEVNULL
+    try:
+        return copy.deepcopy(obj)
+    finally:
+        sys.stdout = old_stdout
+
+
 def clone(algorithm: T, *, safe: bool = False) -> T:  # noqa: C901, PLR0911, PLR0912
     """Construct a new algorithm object with the same parameters.
 
@@ -957,76 +1118,86 @@ def clone(algorithm: T, *, safe: bool = False) -> T:  # noqa: C901, PLR0911, PLR
         If safe is False, clone will fall back to a deep copy on objects that are not algorithms.
 
     """
+    algo_type = type(algorithm)
+    if not safe and algo_type in _IMMUTABLE_ATOMIC_TYPES:
+        return algorithm
     if algorithm is NOTHING:
         return algorithm
-    # Handle named tuple
-    if isinstance(algorithm, tuple) and hasattr(algorithm, "_asdict") and hasattr(algorithm, "_fields"):
-        return type(algorithm)(*(clone(a, safe=safe) for a in algorithm))
-    if isinstance(algorithm, dict):
+    if algo_type is dict:
         return {k: clone(v, safe=safe) for k, v in algorithm.items()}
-    if isinstance(algorithm, (list, tuple, set, frozenset)):
-        return type(algorithm)([clone(a, safe=safe) for a in algorithm])
+    if algo_type is list:
+        return [clone(a, safe=safe) for a in algorithm]
+    if algo_type is tuple:
+        return tuple([clone(a, safe=safe) for a in algorithm])
 
     # Compared to sklearn, we check specifically for BaseTpcpObject and not just if `get_params` is defined on the
     # object.
-    # Due to the way algorithms/pipelines in tpcp work, they need to inherit from BaseTpcpObject.
-    # Therefore, we check explicitly for that, as we do not want to accidentally treat a sklearn algo (or similar) as
-    # algorithm
-    if not isinstance(algorithm, BaseTpcpObject):
-        if safe:
-            raise TypeError(
-                f"Cannot clone object '{algorithm!r}' (type {type(algorithm)}): "
-                "it does not seem to be a compatible algorithm/pipline class or general `tpcp` object as it does not "
-                "inherit from `BaseTpcpObject` or `Algorithm` or `Pipeline`."
-            )
-        # We delay an potential tensorflow and torch input until here, because the import is expensive.
-        # We only import, when the modules have been used before.
-        # Let's hope this does not explode in a multi-processing context, but let's see.
-        if "tensorflow" in sys.modules:
-            import tensorflow as tf
+    if isinstance(algorithm, BaseTpcpObject):
+        klass = algo_type
+        default_get_params = klass.get_params is BaseTpcpObject.get_params
+        default_clone_param = (
+            getattr(klass.__clone_param__, "__func__", None) is BaseTpcpObject.__clone_param__.__func__
+        )
+        if default_get_params:
+            if not klass.__dict__.get("__tpcp_validated_hidden__", False):
+                _recursive_validate(klass)
+            valid_fields = _get_param_names_tuple(klass)
+            if default_clone_param:
+                new_object_params = {}
+                for name in valid_fields:
+                    val = getattr(algorithm, name)
+                    new_object_params[name] = val if type(val) in _IMMUTABLE_ATOMIC_TYPES else clone(val, safe=False)
+            else:
+                new_object_params = {
+                    name: klass.__clone_param__(name, getattr(algorithm, name)) for name in valid_fields
+                }
         else:
-            tf = None
+            new_object_params = algorithm.get_params(deep=False)
+            if default_clone_param:
+                for name, param in new_object_params.items():
+                    if type(param) not in _IMMUTABLE_ATOMIC_TYPES:
+                        new_object_params[name] = clone(param, safe=False)
+            else:
+                for name, param in new_object_params.items():
+                    new_object_params[name] = klass.__clone_param__(name, param)
 
-        if "torch" in sys.modules:
-            import torch
+        new_object = klass(**new_object_params)
+
+        # quick sanity check of the parameters of the clone
+        if default_get_params:
+            for name, param1 in new_object_params.items():
+                if getattr(new_object, name) is not param1:
+                    raise RuntimeError(
+                        f"Cannot clone object {algorithm}, as the constructor either does not set or modifies "
+                        f"parameter {name}"
+                    )
         else:
-            torch = None
+            params_set = new_object.get_params(deep=False)
+            for name, param1 in new_object_params.items():
+                if param1 is not params_set[name]:
+                    raise RuntimeError(
+                        f"Cannot clone object {algorithm}, as the constructor either does not set or modifies "
+                        f"parameter {name}"
+                    )
+        return new_object
 
-        # We have one special case for torch here, as apparently torch objects can not be deepcopied.
-        # https://github.com/pytorch/tutorials/issues/2177
-        if torch is not None and isinstance(algorithm, torch.nn.Module):
-            buffer = io.BytesIO()
-            torch.save(algorithm, buffer)
-            buffer.seek(0)
-            model = torch.load(buffer, weights_only=False)
-            buffer.close()
-            return model
-        if tf is not None and isinstance(algorithm, tf.keras.Model):
-            model_copy = tf.keras.models.clone_model(algorithm)
-            model_copy.set_weights(algorithm.get_weights())
-            return model_copy
-        # For some reason, some libraries print stuff to stdout when cloning.
-        with Path(os.devnull).open("w") as devnull, contextlib.redirect_stdout(devnull):
-            return copy.deepcopy(algorithm)
+    # Handle subclasses of tuple (including namedtuples), dict, list, set, frozenset
+    if isinstance(algorithm, tuple):
+        if hasattr(algorithm, "_asdict") and hasattr(algorithm, "_fields"):
+            return algo_type(*(clone(a, safe=safe) for a in algorithm))
+        return algo_type([clone(a, safe=safe) for a in algorithm])
+    if isinstance(algorithm, dict):
+        return {k: clone(v, safe=safe) for k, v in algorithm.items()}
+    if isinstance(algorithm, (list, set, frozenset)):
+        return algo_type([clone(a, safe=safe) for a in algorithm])
 
-    klass = algorithm.__class__
-    new_object_params = algorithm.get_params(deep=False)
-    for name, param in new_object_params.items():
-        # We defer the actual cloning of the parameters to the class itself to allow to handle stupid edge cases on
-        # user side without modifying tpcp itself.
-        new_object_params[name] = klass.__clone_param__(name, param)
-    new_object = klass(**new_object_params)
-    params_set = new_object.get_params(deep=False)
-
-    # quick sanity check of the parameters of the clone
-    for name in new_object_params:
-        param1 = new_object_params[name]
-        param2 = params_set[name]
-        if param1 is not param2:
-            raise RuntimeError(
-                f"Cannot clone object {algorithm}, as the constructor either does not set or modifies parameter {name}"
-            )
-    return new_object
+    if safe:
+        raise TypeError(
+            f"Cannot clone object '{algorithm!r}' (type {algo_type}): "
+            "it does not seem to be a compatible algorithm/pipline class or general `tpcp` object as it does not "
+            "inherit from `BaseTpcpObject` or `Algorithm` or `Pipeline`."
+        )
+    return _clone_non_tpcp(algorithm)
 
 
 class BaseFactory:

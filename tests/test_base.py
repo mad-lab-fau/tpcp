@@ -899,3 +899,80 @@ def test_validation_triggered_with_child_class_without_init():
         Child(a=1)
 
     assert "`a`" in str(e.value)
+
+
+def test_init_wrapper_supports_positional_only_and_kwonly_parameters():
+    class MixedInit(Algorithm):
+        def __init__(self, a, b=cf([1]), /, c=2, *, d=cf({"k": 1})):
+            self.a = a
+            self.b = b
+            self.c = c
+            self.d = d
+
+    obj1 = MixedInit(10)
+    obj2 = MixedInit(10, [2], 3, d={"k": 2})
+    assert obj1.get_params() == {"a": 10, "b": [1], "c": 2, "d": {"k": 1}}
+    assert obj1.b is not MixedInit(10).b
+    assert obj1.d is not MixedInit(10).d
+    assert obj2.get_params() == {"a": 10, "b": [2], "c": 3, "d": {"k": 2}}
+
+    class BadPosOnly(Algorithm):
+        def __init__(self, a, /, b=1):
+            self.a = a + 1
+            self.b = b
+
+    with pytest.raises(RuntimeError, match="`a`"):
+        BadPosOnly(1)
+
+
+def test_clone_edge_cases_and_stdout_suppression(capsys):
+    class NoisyDeepcopy:
+        def __init__(self, val):
+            self.val = val
+
+        def __deepcopy__(self, memo):
+            print("NOISY_CLONE")
+            return NoisyDeepcopy(self.val)
+
+    class CustomInt(int):
+        def __new__(cls, val, tag="x"):
+            obj = super().__new__(cls, val)
+            obj.tag = tag
+            return obj
+
+    # safe=True still rejects non-TPCP scalars
+    with pytest.raises(TypeError, match="Cannot clone object"):
+        clone(42, safe=True)
+
+    # Subclass of int with custom attribute is deepcopied rather than returned via exact-type fast path
+    ci = CustomInt(5, tag="orig")
+    ci_clone = clone(ci)
+    assert ci_clone == 5
+    assert ci_clone.tag == "orig"
+
+    # Object numpy arrays deepcopy inner mutables
+    obj_arr = np.empty(1, dtype=object)
+    obj_arr[0] = [1, 2]
+    obj_arr_clone = clone(obj_arr)
+    assert obj_arr_clone is not obj_arr
+    assert obj_arr_clone[0] is not obj_arr[0]
+    assert obj_arr_clone[0] == [1, 2]
+
+    # Fortran-order numpy array preserves layout and independence
+    f_arr = np.asfortranarray(np.arange(6).reshape(2, 3))
+    f_clone = clone(f_arr)
+    assert f_clone is not f_arr
+    assert f_clone.flags.f_contiguous
+    assert np.array_equal(f_clone, f_arr)
+
+    # MaskedArray subclass preserves mask
+    m_arr = np.ma.array([1, 2, 3], mask=[False, True, False])
+    m_clone = clone(m_arr)
+    assert isinstance(m_clone, np.ma.MaskedArray)
+    assert np.array_equal(m_clone.mask, m_arr.mask)
+
+    # Stdout during deepcopy is suppressed
+    noisy_clone = clone(NoisyDeepcopy(7))
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert noisy_clone.val == 7
