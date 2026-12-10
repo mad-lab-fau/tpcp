@@ -1106,13 +1106,35 @@ def test_reset_deep_clones_by_default_and_shallow_clones_when_disabled():
             reset([1, 2], safe=True)
         assert reset(model, safe=False) is model
 
-        # Cyclic containers do not cause RecursionError
+        # Cyclic plain containers do not cause RecursionError and stay shared by reference
         cyclic = []
         cyclic.append(cyclic)
         cyclic_algo = LeafAlgo(model=cyclic, weights=arr)
         cyclic_reset = cyclic_algo.reset()
         assert cyclic_reset is not cyclic_algo
         assert cyclic_reset.model is cyclic
+
+        # Cyclic containers holding a TPCP child reconnect cycles to rebuilt containers without stale results
+        cyclic_child = LeafAlgo(model=model, weights=arr)
+        cyclic_child.result_ = "stale"
+        cyclic_with_child = [cyclic_child]
+        cyclic_with_child.append(cyclic_with_child)
+        parent_cyclic = LeafAlgo(model=cyclic_with_child, weights=arr)
+        parent_cyclic_reset = parent_cyclic.reset()
+        assert parent_cyclic_reset.model is not cyclic_with_child
+        assert parent_cyclic_reset.model[1] is parent_cyclic_reset.model
+        assert parent_cyclic_reset.model[0] is not cyclic_child
+        assert not hasattr(parent_cyclic_reset.model[0], "result_")
+        assert not hasattr(parent_cyclic_reset.model[1][0], "result_")
+        assert parent_cyclic_reset.model[0].model is model
+
+        cyclic_dict: dict[str, Any] = {"child": cyclic_child}
+        cyclic_dict["self"] = cyclic_dict
+        parent_cyclic_dict_reset = LeafAlgo(model=cyclic_dict, weights=arr).reset()
+        assert parent_cyclic_dict_reset.model is not cyclic_dict
+        assert parent_cyclic_dict_reset.model["self"] is parent_cyclic_dict_reset.model
+        assert not hasattr(parent_cyclic_dict_reset.model["self"]["child"], "result_")
+        assert parent_cyclic_dict_reset.model["child"].model is model
 
 
 def test_reset_raises_if_constructor_modifies_parameter():

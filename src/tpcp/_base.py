@@ -1305,6 +1305,102 @@ def _shallow_clone_tpcp_object(algorithm: BaseTpcpObjectT, _active: set[int] | N
     return new_object
 
 
+class _CyclicTpcpContainerError(Exception):
+    def __init__(self, root_id: int) -> None:
+        self.root_id = root_id
+
+
+class _TupleBackRef:
+    __slots__ = ("target_id",)
+
+    def __init__(self, target_id: int) -> None:
+        self.target_id = target_id
+
+
+def _container_contains_tpcp(obj: Any, seen: set[int]) -> bool:
+    if isinstance(obj, BaseTpcpObject):
+        return True
+    if not isinstance(obj, (list, tuple, dict, set, frozenset)):
+        return False
+    obj_id = id(obj)
+    if obj_id in seen:
+        return False
+    seen.add(obj_id)
+    values = obj.values() if isinstance(obj, dict) else obj
+    return any(_container_contains_tpcp(v, seen) for v in values)
+
+
+def _patch_tuple_backrefs(memo: dict[int, Any], target_id: int, resolved: Any) -> None:
+    for container in memo.values():
+        if isinstance(container, list):
+            for idx, item in enumerate(container):
+                if isinstance(item, _TupleBackRef) and item.target_id == target_id:
+                    container[idx] = resolved
+        elif isinstance(container, dict):
+            for k, v in container.items():
+                if isinstance(v, _TupleBackRef) and v.target_id == target_id:
+                    container[k] = resolved
+
+
+def _shallow_clone_cyclic(  # noqa: C901, PLR0911, PLR0912
+    obj: Any,
+    *,
+    safe: bool,
+    memo: dict[int, Any],
+    pending_tuples: set[int],
+) -> Any:
+    obj_type = type(obj)
+    if not safe and obj_type in _IMMUTABLE_ATOMIC_TYPES:
+        return obj
+    if obj is NOTHING:
+        return obj
+    obj_id = id(obj)
+    if obj_id in memo:
+        return memo[obj_id]
+    if isinstance(obj, BaseTpcpObject):
+        return _shallow_clone_tpcp_object(obj)
+    if not isinstance(obj, (list, tuple, dict, set, frozenset)):
+        if safe:
+            raise TypeError(
+                f"Cannot reset object '{obj!r}' (type {obj_type}): "
+                "it does not seem to be a compatible algorithm/pipline class or general `tpcp` object as it does not "
+                "inherit from `BaseTpcpObject` or `Algorithm` or `Pipeline`."
+            )
+        return obj
+    if not safe and not _container_contains_tpcp(obj, set()):
+        return obj
+    if isinstance(obj, list):
+        new_list: Any = [] if obj_type is list else obj_type()
+        memo[obj_id] = new_list
+        new_list.extend(_shallow_clone_cyclic(a, safe=safe, memo=memo, pending_tuples=pending_tuples) for a in obj)
+        return new_list
+    if isinstance(obj, dict):
+        new_dict: dict[Any, Any] = {}
+        memo[obj_id] = new_dict
+        for k, v in obj.items():
+            new_dict[k] = _shallow_clone_cyclic(v, safe=safe, memo=memo, pending_tuples=pending_tuples)
+        return new_dict
+    if isinstance(obj, tuple):
+        if obj_id in pending_tuples:
+            return _TupleBackRef(obj_id)
+        pending_tuples.add(obj_id)
+        try:
+            items = [_shallow_clone_cyclic(a, safe=safe, memo=memo, pending_tuples=pending_tuples) for a in obj]
+        finally:
+            pending_tuples.discard(obj_id)
+        if obj_type is tuple:
+            new_tuple: Any = tuple(items)
+        elif hasattr(obj, "_asdict") and hasattr(obj, "_fields"):
+            new_tuple = obj_type(*items)
+        else:
+            new_tuple = obj_type(items)
+        memo[obj_id] = new_tuple
+        _patch_tuple_backrefs(memo, obj_id, new_tuple)
+        return new_tuple
+    items = [_shallow_clone_cyclic(a, safe=safe, memo=memo, pending_tuples=pending_tuples) for a in obj]
+    return obj_type(items)
+
+
 def _shallow_clone(algorithm: T, *, safe: bool = False, _active: set[int] | None = None) -> T:  # noqa: C901, PLR0911, PLR0912
     """Recursively recreate ``BaseTpcpObject`` shells without deep-copying non-tpcp leaf objects."""
     algo_type = type(algorithm)
@@ -1327,6 +1423,8 @@ def _shallow_clone(algorithm: T, *, safe: bool = False, _active: set[int] | None
     if isinstance(algorithm, (list, tuple, dict, set, frozenset)):
         obj_id = id(algorithm)
         if _active is not None and obj_id in _active:
+            if _container_contains_tpcp(algorithm, set()):
+                raise _CyclicTpcpContainerError(obj_id)
             return algorithm
         active = _active if _active is not None else set()
         active.add(obj_id)
@@ -1361,6 +1459,10 @@ def _shallow_clone(algorithm: T, *, safe: bool = False, _active: set[int] | None
                     return cast("T", algo_type(*new_items))
                 return cast("T", algo_type(new_items))
             return cast("T", algo_type(new_items))
+        except _CyclicTpcpContainerError as exc:
+            if exc.root_id != obj_id:
+                raise
+            return cast("T", _shallow_clone_cyclic(algorithm, safe=safe, memo={}, pending_tuples=set()))
         finally:
             active.discard(obj_id)
 
