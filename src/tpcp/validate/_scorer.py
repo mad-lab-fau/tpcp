@@ -425,11 +425,11 @@ class Scorer(Generic[PipelineT, DatasetT], BaseTpcpObject):
             group_label = None
             group_label_available = False
             try:
-                # We need to clone here again, to make sure that the run for each data point is truly independent.
+                # Reset the pipeline before each data point so results and stray attributes never leak across runs.
                 group_label = d.group_label
                 group_label_available = True
                 with warning_error_context("datapoint", {"index": i, "group_label": group_label}):
-                    score = self.score_func(pipeline.clone(), d)
+                    score = self.score_func(pipeline.reset(), d)
             except Exception as e:
                 group_label_display = "<unavailable>"
                 if group_label_available:

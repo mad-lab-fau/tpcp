@@ -307,9 +307,9 @@ def _check_safe_run(algorithm: AlgorithmT, old_method: Callable, *args: Any, **k
             "This must not happen to make sure individual runs of the algorithm/pipeline are independent.\n\n"
             "This usually happens when you use an algorithm object or other mutable objects as a parameter to your "
             "algorithm/pipeline. "
-            "In this case, make sure you call `algo_object.clone()` or more general `clone(mutable_input)` on the "
-            f"object within the `{old_method.__name__}` method before modifying the mutable or running the nested "
-            "algorithm."
+            "In this case, make sure you call `algo_object.reset()` before running a nested algorithm "
+            "(or `algo_object.clone()` / `clone(mutable_input)` before modifying a mutable object) "
+            f"within the `{old_method.__name__}` method."
         )
     if not isinstance(output, algo_cls):
         raise TypeError(

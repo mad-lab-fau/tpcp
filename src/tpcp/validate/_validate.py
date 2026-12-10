@@ -212,7 +212,7 @@ def validate(
         )
 
     results = _score(
-        pipeline.clone(),
+        pipeline.reset(),
         dataset,
         scoring,
         None,

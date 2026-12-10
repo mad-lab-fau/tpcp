@@ -722,3 +722,59 @@ class TestWeirdScoringStuff:
         assert get_config()["runtime_safety_checks"] is True
         # Earlier scored datapoints are released once scoring finishes rather than retained in a list
         assert all(ref() is None for ref in seen_refs)
+
+    def test_scorer_and_validate_use_reset_respecting_runtime_safety_checks(self):
+        from tpcp import Algorithm, config_context
+        from tpcp.validate import no_agg, validate
+
+        class UncopyableModel:
+            def __deepcopy__(self, memo):
+                raise AssertionError("deepcopy must not be called when runtime_safety_checks=False")
+
+        class InnerAlgo(Algorithm):
+            _action_methods = "detect"
+
+            def __init__(self, model):
+                self.model = model
+
+            def detect(self, x):
+                self.val_ = x
+                return self
+
+        class ResetPipeline(Pipeline):
+            def __init__(self, algo):
+                self.algo = algo
+
+            def run(self, datapoint):
+                algo = self.algo.reset()
+                algo.detect(int(datapoint.index["value"].iloc[0]))
+                self.out_ = algo.val_
+                self.stray = "should_be_dropped"
+                return self
+
+        model = UncopyableModel()
+        pipe = ResetPipeline(InnerAlgo(model))
+        ds = DummyDataset()
+
+        def score_func(p, d):
+            assert not hasattr(p, "out_")
+            assert not hasattr(p, "stray")
+            assert p.algo.model is model
+            p.safe_run(d)
+            return {"val": float(p.out_), "pipe": no_agg(p)}
+
+        with config_context(runtime_safety_checks=False):
+            agg_scores, single_scores = Scorer(score_func)(pipe, ds)
+            assert agg_scores["val"] == 2.0
+            # Returned pipes via no_agg remain distinct instances with their own results
+            returned_pipes = single_scores["pipe"]
+            assert [p.out_ for p in returned_pipes] == [0, 1, 2, 3, 4]
+            assert len({id(p) for p in returned_pipes}) == 5
+
+            val_res = validate(pipe, ds, scoring=score_func, progress_bar=False)
+            assert val_res["agg__val"] == 2.0
+
+        # With runtime_safety_checks=True (default), Scorer still deep-clones the model
+        with pytest.raises(ScorerFailedError) as exc_info:
+            Scorer(score_func)(pipe, ds)
+        assert isinstance(exc_info.value.__cause__, AssertionError)
