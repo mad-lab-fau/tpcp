@@ -46,8 +46,8 @@ class MyPipeline(Pipeline[ECGExampleData]):
         self.algorithm = algorithm
 
     def run(self, datapoint: ECGExampleData):
-        # Note: We need to clone the algorithm instance, to make sure we don't leak any data between runs.
-        algo = self.algorithm.clone()
+        # Note: We reset the algorithm instance so results from one run cannot leak into another.
+        algo = self.algorithm.reset()
         algo.detect(datapoint.data["ecg"], datapoint.sampling_rate_hz)
 
         self.r_peak_positions_ = algo.r_peak_positions_

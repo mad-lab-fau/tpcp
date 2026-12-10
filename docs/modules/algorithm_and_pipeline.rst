@@ -33,7 +33,7 @@ Functions
     set_config
     config_context
 
-The :ref:`action safety example <action_safety>` shows how to check action methods and configure checks in parallel tasks.
+The :ref:`action safety example <action_safety>` shows how to check action methods, use :meth:`~tpcp.BaseTpcpObject.reset` for inference, and configure ``runtime_safety_checks`` in parallel tasks.
 
 The :doc:`typing helpers <types>` include type variables for algorithms and pipelines that retain
 the concrete subclass in generic code.

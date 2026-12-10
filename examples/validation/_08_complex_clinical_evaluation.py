@@ -471,7 +471,7 @@ class EventPipeline(OptimizablePipeline[BaseMovementStudyDataset], Generic[A]):
 
     def run(self, datapoint: BaseMovementStudyDataset) -> Self:
         """Predict one recording without reading reference annotations."""
-        self.events_ = self.algorithm.clone().detect(datapoint.data).events_
+        self.events_ = self.algorithm.reset().detect(datapoint.data).events_
         return self
 
     def self_optimize(

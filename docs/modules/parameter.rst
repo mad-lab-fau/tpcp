@@ -28,6 +28,7 @@ Utility functions
    :template: function.rst
 
     clone
+    reset
     cf
 
 Utility classes
