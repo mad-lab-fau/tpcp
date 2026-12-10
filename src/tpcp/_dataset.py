@@ -687,13 +687,12 @@ class _Dataset(BaseTpcpObject, Generic[GroupLabelT]):
                 vals = arr._ndarray.tolist()
                 first = vals[0]
                 if type(first) is str:
-                    if not all(v == first for v in vals):
+                    if not all(type(v) is str and v == first for v in vals):
                         return False
                     continue
-            if pd.isna(arr).all():
-                continue
+                return len(index[cols].drop_duplicates()) == 1
             if pd.isna(arr).any():
-                return False
+                return len(index[cols].drop_duplicates()) == 1
             vals = arr.tolist()
             first = vals[0]
             if not all(v == first for v in vals):

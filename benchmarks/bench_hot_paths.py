@@ -614,6 +614,9 @@ def compare_results(base_path: Path, new_path: Path) -> None:
         print(f"{r['category']:<12} {name:<34} {_fmt_us(b):>11} {_fmt_us(n):>11} {speedup:>8.2f}x {reduction:>9.1f}%")
 
     print("-" * 92)
+    if not all_ratios:
+        print("\nNo comparable benchmarks found between the two result files.")
+        return
     print("\nCategory geometric mean speedups:")
     for cat, ratios in cat_ratios.items():
         gmean = statistics.geometric_mean(ratios)

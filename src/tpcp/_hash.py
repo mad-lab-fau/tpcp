@@ -49,14 +49,17 @@ _OBJ_REDUCE_EX = object.__reduce_ex__
 _OBJ_REDUCE = object.__reduce__
 _OBJ_GETSTATE = object.__getstate__
 _TUPLE_REDUCE_EX = tuple.__reduce_ex__
+_PY_TPFLAGS_HEAPTYPE = 1 << 9
 
 # Precompiled struct packers (single-byte type tag + payload, zero bytes concatenation)
 _PACK_Bq = struct.Struct("<Bq").pack
+_PACK_Bqq = struct.Struct("<Bqq").pack
 _PACK_BQ = struct.Struct("<BQ").pack
 _PACK_Bd = struct.Struct("<Bd").pack
 _PACK_Bdd = struct.Struct("<Bdd").pack
 _PACK_BQQ = struct.Struct("<BQQ").pack
 _PACK_Q = struct.Struct("<Q").pack
+_PACK_q = struct.Struct("<q").pack
 
 # Tag bytes (integers for struct.pack('<B...'))
 _TAG_INT64 = ord("I")
@@ -465,8 +468,59 @@ def _sub_digest(val: Any, coerce_mmap: bool, lib: _LibTypes) -> bytes:
     return sub_h.digest()
 
 
-def _hash_numpy_array(  # noqa: PLR0912
-    arr: Any, hasher: Any, update: Any, active: set[int], coerce_mmap: bool, lib: _LibTypes, *, is_memmap: bool = False
+def _is_pure_python_state_type(cls: type) -> bool:
+    """Return True when ``cls`` has no C-level base payload and no custom constructor reduction args."""
+    if (
+        cls.__reduce_ex__ is not _OBJ_REDUCE_EX
+        or cls.__reduce__ is not _OBJ_REDUCE
+        or hasattr(cls, "__getnewargs__")
+        or hasattr(cls, "__getnewargs_ex__")
+    ):
+        return False
+    for base in cls.__mro__:
+        if not (base.__flags__ & _PY_TPFLAGS_HEAPTYPE):
+            return base is object
+    return False
+
+
+def _hash_numpy_dtype(dtype: Any, update: Callable[[bytes | memoryview], None]) -> None:
+    """Hash a NumPy dtype completely, including structured/overlapping fields and subarray dtypes."""
+    if dtype.names is None and dtype.subdtype is None:
+        _hash_str(dtype.str, update)
+        return
+    if dtype.subdtype is not None:
+        sub_dt, sub_shape = dtype.subdtype
+        update(b"DSUB")
+        _hash_numpy_dtype(sub_dt, update)
+        update(_PACK_Q(len(sub_shape)))
+        for dim in sub_shape:
+            update(_PACK_Q(dim))
+        return
+    update(b"DSTR")
+    update(_PACK_BQQ(1 if dtype.isalignedstruct else 0, dtype.itemsize, len(dtype.names)))
+    fields = dtype.fields
+    for name in dtype.names:
+        _hash_str(name, update)
+        entry = fields[name]
+        update(_PACK_Q(entry[1]))
+        if len(entry) == 3:
+            update(b"T1")
+            _hash_str(str(entry[2]), update)
+        else:
+            update(b"T0")
+        _hash_numpy_dtype(entry[0], update)
+
+
+def _hash_numpy_array(  # noqa: C901, PLR0912
+    arr: Any,
+    hasher: Any,
+    update: Any,
+    active: set[int],
+    coerce_mmap: bool,
+    lib: _LibTypes,
+    *,
+    is_memmap: bool = False,
+    include_strides: bool = True,
 ) -> None:
     if is_memmap and not coerce_mmap:
         update(b"MM")
@@ -474,10 +528,7 @@ def _hash_numpy_array(  # noqa: PLR0912
     else:
         update(b"NP")
     dtype = arr.dtype
-    dtype_desc = repr(dtype.descr) if dtype.names is not None else dtype.str
-    dtype_bytes = dtype_desc.encode("utf-8", "surrogatepass")
-    update(_PACK_BQ(_TAG_STR, len(dtype_bytes)))
-    update(dtype_bytes)
+    _hash_numpy_dtype(dtype, update)
     shape = arr.shape
     ndim = len(shape)
     if ndim == 1:
@@ -488,6 +539,16 @@ def _hash_numpy_array(  # noqa: PLR0912
         update(_PACK_BQ(0, ndim))
         for dim in shape:
             update(_PACK_Q(dim))
+    if include_strides:
+        strides = arr.strides
+        if ndim == 1:
+            update(_PACK_Bq(1, strides[0]))
+        elif ndim == 2:
+            update(_PACK_Bqq(2, strides[0], strides[1]))
+        else:
+            update(_PACK_BQ(0, ndim))
+            for st in strides:
+                update(_PACK_q(st))
     if dtype.hasobject:
         arr_id = id(arr)
         if arr_id in active:
@@ -512,7 +573,7 @@ def _hash_numpy_array(  # noqa: PLR0912
 def _hash_pd_array(arr: Any, hasher: Any, update: Any, active: set[int], coerce_mmap: bool, lib: _LibTypes) -> None:
     t_arr = type(arr)
     if t_arr is lib.np_ndarray:
-        _hash_numpy_array(arr, hasher, update, active, coerce_mmap, lib)
+        _hash_numpy_array(arr, hasher, update, active, coerce_mmap, lib, include_strides=False)
         return
     if lib.pd_string_array is not None and isinstance(arr, lib.pd_string_array) and hasattr(arr, "_ndarray"):
         update(b"PSA")
@@ -529,26 +590,27 @@ def _hash_pd_array(arr: Any, hasher: Any, update: Any, active: set[int], coerce_
                 for item in items:
                     _hash_obj(item, hasher, update, active, coerce_mmap, lib)
         else:
-            _hash_numpy_array(raw, hasher, update, active, coerce_mmap, lib)
+            _hash_numpy_array(raw, hasher, update, active, coerce_mmap, lib, include_strides=False)
         return
     if lib.pd_categorical is not None and isinstance(arr, lib.pd_categorical):
         update(b"PCAT")
         update(b"T" if arr.ordered else b"F")
         _hash_pd_index(arr.categories, hasher, update, active, coerce_mmap, lib)
-        _hash_numpy_array(arr.codes, hasher, update, active, coerce_mmap, lib)
+        _hash_numpy_array(arr.codes, hasher, update, active, coerce_mmap, lib, include_strides=False)
         return
     if lib.pd_base_masked and isinstance(arr, lib.pd_base_masked):
         update(b"PMASK")
         _hash_str(str(arr.dtype), update)
         mask = arr._mask
         data = lib.np_mod.where(mask, 0, arr._data) if mask.any() else arr._data
-        _hash_numpy_array(data, hasher, update, active, coerce_mmap, lib)
-        _hash_numpy_array(mask, hasher, update, active, coerce_mmap, lib)
+        _hash_numpy_array(data, hasher, update, active, coerce_mmap, lib, include_strides=False)
+        _hash_numpy_array(mask, hasher, update, active, coerce_mmap, lib, include_strides=False)
         return
     if lib.pd_dt_arrays and isinstance(arr, lib.pd_dt_arrays) and hasattr(arr, "_ndarray"):
         update(b"PDT")
         _hash_str(str(arr.dtype), update)
-        _hash_numpy_array(arr._ndarray, hasher, update, active, coerce_mmap, lib)
+        _hash_obj(getattr(arr, "freq", None), hasher, update, active, coerce_mmap, lib)
+        _hash_numpy_array(arr._ndarray, hasher, update, active, coerce_mmap, lib, include_strides=False)
         return
     _pickle_fallback(arr, hasher, coerce_mmap, lib)
 
@@ -674,7 +736,7 @@ def _hash_obj(  # noqa: C901, PLR0911, PLR0912, PLR0915
             _hash_str(t.__module__, update)
             _hash_str(t.__qualname__, update)
             dtype = val.dtype
-            _hash_str(dtype.str, update)
+            _hash_numpy_dtype(dtype, update)
             if dtype.hasobject:
                 _hash_obj(val.item(), hasher, update, active, coerce_mmap, lib)
             else:
@@ -691,6 +753,7 @@ def _hash_obj(  # noqa: C901, PLR0911, PLR0912, PLR0915
             try:
                 n_rows, n_cols = val.shape
                 update(_PACK_BQQ(_TAG_DF, n_rows, n_cols))
+                update(b"D1" if val.flags.allows_duplicate_labels else b"D0")
                 _hash_pd_index(val.index, hasher, update, active, coerce_mmap, lib)
                 _hash_pd_index(val.columns, hasher, update, active, coerce_mmap, lib)
                 _hash_dict(val.attrs, hasher, update, active, coerce_mmap, lib)
@@ -706,6 +769,7 @@ def _hash_obj(  # noqa: C901, PLR0911, PLR0912, PLR0915
             active.add(val_id)
             try:
                 update(b"SR")
+                update(b"D1" if val.flags.allows_duplicate_labels else b"D0")
                 _hash_obj(val.name, hasher, update, active, coerce_mmap, lib)
                 _hash_pd_index(val.index, hasher, update, active, coerce_mmap, lib)
                 _hash_dict(val.attrs, hasher, update, active, coerce_mmap, lib)
@@ -806,6 +870,7 @@ def _hash_obj(  # noqa: C901, PLR0911, PLR0912, PLR0915
             _hash_obj(val.func, hasher, update, active, coerce_mmap, lib)
             _hash_obj(val.args, hasher, update, active, coerce_mmap, lib)
             _hash_dict(val.keywords, hasher, update, active, coerce_mmap, lib)
+            _hash_dict(vars(val), hasher, update, active, coerce_mmap, lib)
         finally:
             active.remove(val_id)
         return
@@ -872,11 +937,7 @@ def _hash_obj(  # noqa: C901, PLR0911, PLR0912, PLR0915
         raise ValueError(_SELF_REF_ERROR)
     active.add(val_id)
     try:
-        if (
-            t.__reduce_ex__ is _OBJ_REDUCE_EX
-            and t.__reduce__ is _OBJ_REDUCE
-            and (hasattr(val, "__dict__") or t.__getstate__ is not _OBJ_GETSTATE)
-        ):
+        if _is_pure_python_state_type(t) and (hasattr(val, "__dict__") or t.__getstate__ is not _OBJ_GETSTATE):
             state = val.__getstate__()
             update(b"OBJ")
             _hash_class(t, hasher, update, active, coerce_mmap, lib)
@@ -886,13 +947,22 @@ def _hash_obj(  # noqa: C901, PLR0911, PLR0912, PLR0915
                 _hash_obj(state, hasher, update, active, coerce_mmap, lib)
             return
 
-        if isinstance(val, tuple) and t.__reduce_ex__ is _TUPLE_REDUCE_EX and t.__reduce__ is _OBJ_REDUCE:
+        if (
+            isinstance(val, tuple)
+            and t.__reduce_ex__ is _TUPLE_REDUCE_EX
+            and t.__reduce__ is _OBJ_REDUCE
+            and hasattr(t, "_fields")
+            and not hasattr(t, "__getnewargs_ex__")
+        ):
             update(_PACK_BQ(_TAG_NT, len(val)))
             _hash_class(t, hasher, update, active, coerce_mmap, lib)
             for item in val:
                 _hash_obj(item, hasher, update, active, coerce_mmap, lib)
             if hasattr(val, "__dict__"):
+                update(b"D1")
                 _hash_dict(val.__dict__, hasher, update, active, coerce_mmap, lib)
+            else:
+                update(b"D0")
             return
 
         try:
@@ -908,24 +978,38 @@ def _hash_obj(  # noqa: C901, PLR0911, PLR0912, PLR0915
             return
 
         if isinstance(rv, tuple) and 2 <= len(rv) <= 6:
+            n_rv = len(rv)
             update(b"RD")
             _hash_obj(rv[0], hasher, update, active, coerce_mmap, lib)
             _hash_obj(rv[1], hasher, update, active, coerce_mmap, lib)
-            n_rv = len(rv)
-            if n_rv >= 3:
+            if n_rv >= 3 and rv[2] is not None:
+                update(b"S1")
                 _hash_obj(rv[2], hasher, update, active, coerce_mmap, lib)
+            else:
+                update(b"S0")
             if n_rv >= 4 and rv[3] is not None:
-                update(b"RL")
+                update(b"L1")
                 for item in rv[3]:
+                    update(b"I")
                     _hash_obj(item, hasher, update, active, coerce_mmap, lib)
+                update(b"L/")
+            else:
+                update(b"L0")
             if n_rv >= 5 and rv[4] is not None:
-                update(b"RM")
+                update(b"M1")
                 for k, v in rv[4]:
+                    update(b"K")
                     _hash_obj(k, hasher, update, active, coerce_mmap, lib)
                     _hash_obj(v, hasher, update, active, coerce_mmap, lib)
+                update(b"M/")
+            else:
+                update(b"M0")
             if n_rv == 6 and rv[5] is not None:
-                update(b"RP")
+                update(b"P1")
                 _hash_obj(rv[5], hasher, update, active, coerce_mmap, lib)
+            else:
+                update(b"P0")
+            update(b"RE")
             return
 
         _pickle_fallback(val, hasher, coerce_mmap, lib)

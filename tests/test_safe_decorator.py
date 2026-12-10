@@ -603,6 +603,12 @@ def test_safe_action_detects_scalar_type_sign_and_nested_tuple_mutations():
         ScalarChangePipe(1).run(True)
     with pytest.raises(ValueError, match="did modify the parameters"):
         ScalarChangePipe(0.0).run(-0.0)
+    # Complex signed zero and range stop differences must be caught; identical-bit complex NaN is unchanged
+    with pytest.raises(ValueError, match="did modify the parameters"):
+        ScalarChangePipe(complex(0.0, 0.0)).run(complex(-0.0, 0.0))
+    with pytest.raises(ValueError, match="did modify the parameters"):
+        ScalarChangePipe(range(0, 3, 2)).run(range(0, 4, 2))
+    assert ScalarChangePipe(complex(float("nan"), 0.0)).run(complex(float("nan"), 0.0)).result_ == 1
 
     # Equal non-interned int of exact same type is unchanged
     big = int("123456789012345")
@@ -678,3 +684,63 @@ def test_get_results_evaluates_property_once():
     calls = 0
     assert get_results(algo) == {"computed_": 42}
     assert calls == 1
+
+
+def test_safe_action_custom_get_params_mutating_cached_dict():
+    class CachedParamsPipe(Pipeline):
+        def __init__(self, a=1):
+            self.a = a
+            self._cached_params = {"a": a}
+
+        def get_params(self, deep=True):
+            return self._cached_params
+
+        @make_action_safe
+        def run(self, datapoint):
+            if datapoint == "add":
+                self._cached_params["b"] = 2
+            elif datapoint == "remove":
+                del self._cached_params["a"]
+            self.result_ = 1
+            return self
+
+    with pytest.raises(ValueError, match="did modify the parameters"):
+        CachedParamsPipe().run("add")
+    with pytest.raises(ValueError, match="did modify the parameters"):
+        CachedParamsPipe().run("remove")
+
+
+def test_safe_optimize_detects_deleted_constructor_attr():
+    class DeleteInitAttrOpt(OptimizablePipeline):
+        opt: OptimizableParameter[int]
+
+        def __init__(self, opt=0):
+            self.opt = opt
+            self.cache = 123
+
+        @make_optimize_safe
+        def self_optimize(self, dataset):
+            self.opt += 1
+            del self.cache
+            return self
+
+    with pytest.raises(RuntimeError, match="changed class attributes that are not parameters"):
+        DeleteInitAttrOpt().self_optimize(DummyDataset())
+
+
+def test_get_results_respects_custom_getattribute():
+    class CustomGetAttrAlgo(Pipeline):
+        def __init__(self):
+            self.result_ = 10
+
+        def __getattribute__(self, name):
+            val = super().__getattribute__(name)
+            if name == "result_":
+                return val * 2
+            return val
+
+    from tpcp._algorithm_utils import get_results, is_action_applied
+
+    algo = CustomGetAttrAlgo()
+    assert is_action_applied(algo) is True
+    assert get_results(algo) == {"result_": 20}

@@ -971,6 +971,15 @@ def test_clone_edge_cases_and_stdout_suppression(capsys):
     assert isinstance(m_clone, np.ma.MaskedArray)
     assert np.array_equal(m_clone.mask, m_arr.mask)
 
+    # Structured NumPy scalar (np.void) is mutable and must be deepcopied independently
+    structured_arr = np.array([(1,)], dtype=[("x", "i8")])
+    record = structured_arr[0]
+    record_clone = clone(record)
+    assert record_clone is not record
+    record_clone["x"] = 99
+    assert int(record["x"]) == 1
+    assert int(structured_arr[0]["x"]) == 1
+
     # Stdout during deepcopy is suppressed
     noisy_clone = clone(NoisyDeepcopy(7))
     captured = capsys.readouterr()

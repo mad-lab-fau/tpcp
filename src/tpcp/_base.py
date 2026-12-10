@@ -265,6 +265,32 @@ _IMMUTABLE_ATOMIC_TYPES = frozenset(
         type(Ellipsis),
         type(NotImplemented),
         _Nothing,
+        np.bool_,
+        np.int8,
+        np.int16,
+        np.int32,
+        np.int64,
+        np.uint8,
+        np.uint16,
+        np.uint32,
+        np.uint64,
+        np.intc,
+        np.uintc,
+        np.intp,
+        np.uintp,
+        np.longlong,
+        np.ulonglong,
+        np.float16,
+        np.float32,
+        np.float64,
+        np.longdouble,
+        np.complex64,
+        np.complex128,
+        np.clongdouble,
+        np.str_,
+        np.bytes_,
+        np.datetime64,
+        np.timedelta64,
     }
 )
 
@@ -1050,7 +1076,7 @@ def _is_builtin_class_instance(obj: Any) -> bool:
     return type(obj).__module__ == "builtins"
 
 
-def _clone_non_tpcp(obj: Any) -> Any:  # noqa: PLR0911
+def _clone_non_tpcp(obj: Any) -> Any:
     """Clone a non-BaseTpcpObject leaf value, preserving deep-copy semantics."""
     obj_type = type(obj)
     if obj_type in _IMMUTABLE_ATOMIC_TYPES:
@@ -1060,8 +1086,6 @@ def _clone_non_tpcp(obj: Any) -> Any:  # noqa: PLR0911
             return obj.copy(order="K")
     elif obj_type is pd.DataFrame or obj_type is pd.Series or isinstance(obj, pd.Index):
         return obj.copy(deep=True)
-    elif isinstance(obj, np.generic):
-        return obj
 
     # Delay optional torch/tensorflow checks via sys.modules to avoid expensive imports.
     torch_mod = sys.modules.get("torch")

@@ -667,3 +667,58 @@ class TestWeirdScoringStuff:
         agg_val, _ = scorer(self.DummyPipeline(list(range(5))), DummyDataset())
 
         assert agg_val == 4
+
+    def test_respects_joblib_parallel_config_n_jobs(self):
+        from unittest.mock import patch
+
+        import joblib
+        from sklearn.model_selection import ParameterGrid
+
+        from tpcp.optimize import GridSearch
+        from tpcp.parallel import Parallel as TpcpParallel
+
+        def score_func(pipeline, data_point):
+            return float(pipeline.get_value(data_point))
+
+        scorer = Scorer(score_func, n_jobs=None)
+        pipe = self.DummyPipeline(list(range(5)))
+        ds = DummyDataset()
+
+        with joblib.parallel_config(n_jobs=2, backend="threading"):
+            with patch("tpcp.validate._scorer.Parallel", wraps=TpcpParallel) as spy_parallel:
+                agg_val, _ = scorer(pipe, ds)
+            assert spy_parallel.call_count == 1
+            assert agg_val == 2.0
+
+            gs = GridSearch(
+                pipe,
+                ParameterGrid({"values": [list(range(5)), list(range(1, 6))]}),
+                scoring=scorer,
+                n_jobs=None,
+                progress_bar=False,
+            )
+            with patch("tpcp.optimize._optimize.Parallel", wraps=TpcpParallel) as spy_gs_parallel:
+                gs.optimize(ds)
+            assert spy_gs_parallel.call_count == 1
+            assert gs.best_score_ == 3.0
+
+    def test_serial_scorer_does_not_retain_scored_datapoints_or_leak_config(self):
+        import weakref
+
+        from tpcp._config import get_config, set_config
+
+        seen_refs: list[weakref.ref] = []
+
+        def score_func(pipeline, data_point):
+            assert get_config()["action_safety_checks"] is True
+            seen_refs.append(weakref.ref(data_point))
+            set_config(action_safety_checks=False)
+            return float(pipeline.get_value(data_point))
+
+        assert get_config()["action_safety_checks"] is True
+        scorer = Scorer(score_func, n_jobs=1)
+        agg_val, _ = scorer(self.DummyPipeline(list(range(5))), DummyDataset())
+        assert agg_val == 2.0
+        assert get_config()["action_safety_checks"] is True
+        # Earlier scored datapoints are released once scoring finishes rather than retained in a list
+        assert all(ref() is None for ref in seen_refs)

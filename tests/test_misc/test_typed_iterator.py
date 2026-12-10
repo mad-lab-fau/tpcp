@@ -166,3 +166,20 @@ def test_additional_aggregations():
     assert iterator.results_.result_3 == [3, 6, 9]
 
     assert iterator.additional_results_["additional_results"] == iterator.results_.result_2 + len(data)
+
+
+def test_typed_iterator_handwritten_kwonly_init():
+    from dataclasses import dataclass
+
+    @dataclass
+    class KwOnlyInitResult:
+        value: int
+
+        def __init__(self, *, value):
+            self.value = value
+
+    iterator = TypedIterator(KwOnlyInitResult)
+    for item, r in iterator.iterate([10, 20]):
+        r.value = item * 2
+
+    assert iterator.results_.value == [20, 40]
