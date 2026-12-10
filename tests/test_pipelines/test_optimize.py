@@ -1275,6 +1275,83 @@ def test_gridsearch_isolates_grid_supplied_estimator_below_sklearn_pipeline():
     assert gs_steps.optimized_pipeline_.model.named_steps["clf"].C == 9.0
     assert sorted(gs_steps.gs_results_["agg__score"]) == [3.0, 9.0]
 
+    # Unrelated sibling replacement (model__prep) and untouched step in model__steps stay by reference
+    from sklearn.base import BaseEstimator, TransformerMixin
+
+    class UncopyableTransformer(BaseEstimator, TransformerMixin):
+        def __deepcopy__(self, memo):
+            raise AssertionError("deepcopy must not be called on untouched sibling transformer")
+
+    untouched_prep = UncopyableTransformer()
+    grid_clf_2 = LogisticRegression(C=1.0)
+    pipe_two_steps = SklearnWrapperPipeline(
+        model=SklearnPipeline([("prep", "passthrough"), ("clf", LogisticRegression(C=0.5))]),
+        heavy=heavy,
+    )
+
+    def score_func_two(p, d):
+        assert p.heavy is heavy
+        assert p.model.named_steps["prep"] is untouched_prep
+        return p.safe_run(d).score_
+
+    for grid_dict in (
+        {"model__prep": [untouched_prep], "model__clf": [grid_clf_2], "model__clf__C": [4.0, 8.0]},
+        {"model__steps": [[("prep", untouched_prep), ("clf", grid_clf_2)]], "model__clf__C": [4.0, 8.0]},
+    ):
+        gs_sibling = GridSearch(
+            pipe_two_steps,
+            ParameterGrid(grid_dict),
+            scoring=score_func_two,
+            return_optimized=False,
+            progress_bar=False,
+        )
+        with config_context(runtime_safety_checks=False):
+            gs_sibling.optimize(DummyDataset())
+
+        assert grid_clf_2.C == 1.0
+        assert sorted(gs_sibling.gs_results_["agg__score"]) == [4.0, 8.0]
+
+
+def test_gridsearch_return_optimized_respects_custom_clone_param_hook():
+    from tpcp import config_context
+
+    class CustomCloneBox:
+        def __init__(self, val):
+            self.val = val
+
+        def __deepcopy__(self, memo):
+            raise AssertionError("deepcopy must not bypass __clone_param__")
+
+    class HookPipeline(Pipeline):
+        def __init__(self, box):
+            self.box = box
+
+        @classmethod
+        def __clone_param__(cls, param_name, value):
+            if param_name == "box":
+                return CustomCloneBox(value.val)
+            return super().__clone_param__(param_name, value)
+
+        def run(self, datapoint):
+            self.score_ = float(self.box.val)
+            return self
+
+    b1 = CustomCloneBox(1.0)
+    b2 = CustomCloneBox(5.0)
+    gs = GridSearch(
+        HookPipeline(CustomCloneBox(0.0)),
+        ParameterGrid({"box": [b1, b2]}),
+        scoring=lambda p, d: p.safe_run(d).score_,
+        return_optimized=True,
+        progress_bar=False,
+    )
+
+    with config_context(runtime_safety_checks=False):
+        gs.optimize(DummyDataset())
+
+    assert gs.optimized_pipeline_.box.val == 5.0
+    assert gs.optimized_pipeline_.box is not b2
+
 
 def test_gridsearch_composite_param_grid_preserves_untouched_siblings_by_reference():
     from sklearn.linear_model import LogisticRegression
