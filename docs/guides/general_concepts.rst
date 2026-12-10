@@ -108,17 +108,17 @@ Because results are stored on an algorithm instance, calling the action method (
 overwrite the results.
 This means, if you need to generate results for e.g. multiple data points, you need to store the values of the result
 attributes in a different data structure or create a new algorithm instance before you apply the action again.
-The latter can be done using **cloning**.
+The latter can be done using :meth:`~tpcp.BaseTpcpObject.reset` (for inference) or :meth:`~tpcp.BaseTpcpObject.clone` (when parameters will be modified).
 
-Cloning
--------
+Cloning and Resetting
+---------------------
 
 In `tpcp` it is often required to create a copy of an algorithm or pipeline with *identical configuration*.
-For example, when iterating over a dataset and applying an algorithm to each data point, you want to have a "fresh"
-instance of the algorithm to eliminate any chance of train-test leaks and to not overwrite the results stored on the
-algorithm object.
-In `tpcp` we use the `clone` method for that.
-It creates a new instance of an algorithm with the same parameters. All parameters are copied as well in case they are
+There are two complementary methods for this: :meth:`~tpcp.BaseTpcpObject.clone` and :meth:`~tpcp.BaseTpcpObject.reset`.
+
+Use :meth:`~tpcp.BaseTpcpObject.clone` whenever you need a **fully independent deep copy** — for example, before
+calling :meth:`~tpcp.BaseTpcpObject.set_params` or running ``self_optimize`` where parameters will be modified.
+It creates a new instance of an algorithm with the same parameters, and deep-copies all parameters in case they are
 nested algorithms or other complex structures.
 
 .. code-block:: python
@@ -135,8 +135,8 @@ nested algorithms or other complex structures.
     >>> my_algo.para
     3
 
-Results and other modifications to an algorithm or pipeline instance are not considered persistent.
-This means they are deleted when cloning the pipeline.
+Results and other non-parameter attributes on an algorithm or pipeline instance are not considered persistent.
+This means they are deleted when cloning or resetting the pipeline.
 
 .. code-block:: python
 
@@ -144,11 +144,28 @@ This means they are deleted when cloning the pipeline.
     >>> my_algo = my_algo.detect(data)
     >>> my_algo.detected_events_
     ...
-    >>> my_algo_clone = my_algo.clone()
-    >>> my_algo_clone.detected_events_
+    >>> my_algo_fresh = my_algo.reset()
+    >>> my_algo_fresh.detected_events_
     Traceback (most recent call last):
         ...
     AttributeError: 'MyAlgo' object has no attribute 'detected_events_'
+
+Use :meth:`~tpcp.BaseTpcpObject.reset` whenever you only need a **fresh instance for inference or action execution**
+(for example, calling ``self.algorithm.reset().detect(...)`` inside ``Pipeline.run``, or scoring across datapoints in
+:class:`~tpcp.validate.Scorer`, :func:`~tpcp.validate.validate`, and :class:`~tpcp.optimize.GridSearch`).
+``reset()`` always returns a new instance with all results and stray non-parameter attributes dropped:
+
+- With ``runtime_safety_checks=True`` (the default), ``reset()`` delegates to ``clone()`` and deep-copies all
+  parameters so accidental parameter mutations cannot leak across runs.
+- With ``runtime_safety_checks=False`` (via :func:`~tpcp.set_config` or :func:`~tpcp.config_context`), ``reset()``
+  returns a **shallow copy** — recreating the object (and any nested :class:`~tpcp.BaseTpcpObject` instances) without
+  results while keeping non-tpcp parameter objects (such as trained PyTorch/Keras/sklearn models or large arrays) by
+  reference instead of deep-copying them.
+
+.. note::
+    :meth:`~tpcp.BaseTpcpObject.reset` always returns a new copy and does **not** mutate ``self`` in place.
+    Keep using :meth:`~tpcp.BaseTpcpObject.clone` before any code that modifies parameters (such as ``set_params`` or
+    ``self_optimize``). See :ref:`action_safety` for details on ``runtime_safety_checks``.
 
 For more complex situations, it is important to understand how we handle nested parameters in a little more detail.
 When cloning an algorithm or pipeline, we also attempt to clone each parameter.

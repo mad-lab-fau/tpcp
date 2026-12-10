@@ -6,10 +6,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Added
+
+- Added `BaseTpcpObject.reset()` and `tpcp.reset()` to obtain a fresh copy of an algorithm or pipeline for inference
+  with all results and non-parameter attributes removed. With `runtime_safety_checks=True` (the default), `reset()`
+  delegates to deep `clone()`; with `runtime_safety_checks=False`, it returns a shallow copy across nested tpcp
+  objects without deep-copying non-tpcp parameter objects (such as trained models, arrays, or DataFrames).
+
 ### Changed
 
 - Massive performance improvements across all primitives.
   (https://github.com/mad-lab-fau/tpcp/pull/176)
+- `Scorer`, `validate`, `GridSearch`, and caching inference paths now call `reset()` instead of `clone()` so disabling
+  `runtime_safety_checks` avoids deep-copying large immutable/read-only models during inference and grid evaluation
+  while still isolating nested non-tpcp `set_params` targets and keeping full deep cloning for optimization.
+
+### Breaking
+
+- **Approved config flag rename (`action_safety_checks` → `runtime_safety_checks`):** Renamed the runtime configuration
+  key and keyword argument in `get_config`, `set_config`, and `config_context` from `action_safety_checks` to
+  `runtime_safety_checks`. The unified flag controls both runtime action checks (`make_action_safe` /
+  `Pipeline.safe_run`) and whether `reset()` deep-clones (`True`, default) or shallow-copies (`False`). Explicit
+  `clone()` calls and optimization checks remain unaffected. Update callers from `action_safety_checks=` to
+  `runtime_safety_checks=`.
 
 ## [3.6.0] - 2026-12-07
 

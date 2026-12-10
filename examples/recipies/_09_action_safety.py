@@ -71,8 +71,8 @@ except ValueError as error:
 # The checks compare hashes of ``get_params(deep=False)`` before and after the
 # action. Each parameter object's serialized nested state is included, including
 # fitted sklearn model state and results on nested tpcp objects. The action's
-# own results are excluded. Clone a nested algorithm before running it if it
-# is a parameter of the outer algorithm.
+# own results are excluded. Call :meth:`~tpcp.BaseTpcpObject.reset` on a nested
+# algorithm before running it if it is a parameter of the outer algorithm.
 #
 # Custom serializers must include all state relevant to mutation detection;
 # parameters omitted by serialization are not checked separately. For local and
@@ -81,29 +81,74 @@ except ValueError as error:
 # state.
 
 # %%
+# Resetting instances for inference
+# ---------------------------------
+# When running an algorithm or nested algorithm repeatedly for inference, use
+# :meth:`~tpcp.BaseTpcpObject.reset` instead of :meth:`~tpcp.BaseTpcpObject.clone`.
+# ``reset()`` always returns a fresh instance with all results and stray
+# non-parameter attributes removed.
+#
+# - By default (``runtime_safety_checks=True``), ``reset()`` performs a full
+#   deep ``clone()`` so accidental parameter mutations cannot leak across runs.
+# - When ``runtime_safety_checks=False``, ``reset()`` returns a **shallow
+#   copy** (nested tpcp objects are still recreated without results, while
+#   non-tpcp parameter objects such as trained models or arrays are kept by
+#   reference without deep-copying).
+#
+# Keep using :meth:`~tpcp.BaseTpcpObject.clone` whenever parameters will be
+# modified (for example before ``set_params`` or ``self_optimize``).
+shared_weights = [1.0, 2.0, 3.0]
+
+
+class WeightedDetector(Algorithm):
+    _action_methods = "detect"
+
+    def __init__(self, weights):
+        self.weights = weights
+
+    @make_action_safe
+    def detect(self, data):
+        self.scores_ = [v * self.weights[0] for v in data]
+        return self
+
+
+weighted = WeightedDetector(weights=shared_weights).detect(data)
+# With runtime_safety_checks=True (default), reset() deep-clones parameters:
+print("deep copy:", weighted.reset().weights is not shared_weights)
+
+# %%
 # Configuring checks
 # ------------------
-# Checks are enabled by default. Hashing large model parameters can take time.
-# Checks can be disabled for an algorithm whose behavior has already been
-# verified. Use :func:`~tpcp.config_context` to limit the change to a block.
+# Runtime safety checks are enabled by default. Hashing or deep-cloning large
+# model parameters on every datapoint can take time. Once an algorithm's
+# behavior has been verified, disable checks with :func:`~tpcp.config_context`
+# to limit the change to a block.
 print(get_config())
-with config_context(action_safety_checks=False):
+with config_context(runtime_safety_checks=False):
     detector = ThresholdDetector().detect(data)
     print(detector.positions_)
+    # reset() now returns a shallow copy without deep-copying non-tpcp params:
+    fresh_weighted = weighted.reset()
+    print("shallow copy:", fresh_weighted.weights is shared_weights)
+    print("results removed:", not hasattr(fresh_weighted, "scores_"))
 print(get_config())
 
 # %%
-# This skips all checks from ``make_action_safe`` and ``Pipeline.safe_run``:
-# parameter mutation, return-type and result checks, and action-registration
-# warnings. The action still runs normally, including any exceptions it raises.
-# Cloning and optimization checks are unaffected. Nested contexts restore the
-# previous setting, including when the block raises an exception.
+# Setting ``runtime_safety_checks=False`` skips all checks from
+# ``make_action_safe`` and ``Pipeline.safe_run`` (parameter mutation,
+# return-type and result checks, and action-registration warnings) and switches
+# :meth:`~tpcp.BaseTpcpObject.reset` (used internally by
+# :class:`~tpcp.validate.Scorer`, :func:`~tpcp.validate.validate`, and
+# :class:`~tpcp.optimize.GridSearch`) to shallow copying. The action still runs
+# normally, including any exceptions it raises. Explicit ``clone()`` calls and
+# optimization checks are unaffected. Nested contexts restore the previous
+# setting, including when the block raises an exception.
 #
 # For a persistent setting, use :func:`~tpcp.set_config`. Here we restore the
 # previous value so that running the example leaves the configuration unchanged.
 previous_config = get_config()
 try:
-    set_config(action_safety_checks=False)
+    set_config(runtime_safety_checks=False)
     print(get_config())
 finally:
     set_config(**previous_config)
@@ -123,9 +168,9 @@ def run_parallel_example():
     """Run process tasks without making workers import this gallery module."""
 
     def check_in_worker():
-        return get_config()["action_safety_checks"]
+        return get_config()["runtime_safety_checks"]
 
-    with config_context(action_safety_checks=False):
+    with config_context(runtime_safety_checks=False):
         return Parallel(n_jobs=2)(delayed(check_in_worker)() for _ in range(2))
 
 

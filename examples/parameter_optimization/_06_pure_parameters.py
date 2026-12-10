@@ -84,7 +84,7 @@ class QrsPipeline(OptimizablePipeline[ECGExampleData]):
         return self
 
     def run(self, datapoint: ECGExampleData) -> Self:
-        detected = self.algorithm.clone().detect(
+        detected = self.algorithm.reset().detect(
             datapoint.data["ecg"], datapoint.sampling_rate_hz
         )
         min_distance_samples = (
