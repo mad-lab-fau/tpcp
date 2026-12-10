@@ -576,3 +576,105 @@ class TestPipelineSafeRun:
                 else:
                     assert mock_check.call_count == 0
                     assert mock_check_2.call_count == 1
+
+
+class _MutableIntSubclass(int):
+    def __new__(cls, val):
+        obj = super().__new__(cls, val)
+        obj.extra = 0
+        return obj
+
+
+def test_safe_action_detects_scalar_type_sign_and_nested_tuple_mutations():
+    class ScalarChangePipe(Pipeline):
+        def __init__(self, val):
+            self.val = val
+
+        @make_action_safe
+        def run(self, datapoint):
+            self.val = datapoint
+            self.result_ = 1
+            return self
+
+    # Type changes (int -> float, int -> bool) and signed zero (0.0 -> -0.0) must be caught
+    with pytest.raises(ValueError, match="did modify the parameters"):
+        ScalarChangePipe(1).run(1.0)
+    with pytest.raises(ValueError, match="did modify the parameters"):
+        ScalarChangePipe(1).run(True)
+    with pytest.raises(ValueError, match="did modify the parameters"):
+        ScalarChangePipe(0.0).run(-0.0)
+
+    # Equal non-interned int of exact same type is unchanged
+    big = int("123456789012345")
+    big_copy = int("123456789012345")
+    assert big is not big_copy
+    assert ScalarChangePipe(big).run(big_copy).result_ == 1
+
+    # Mutating a list inside a tuple parameter must be caught
+    class TupleMutablePipe(Pipeline):
+        def __init__(self, pair):
+            self.pair = pair
+
+        @make_action_safe
+        def run(self, datapoint):
+            self.pair[1].append(99)
+            self.result_ = 1
+            return self
+
+    with pytest.raises(ValueError, match="did modify the parameters"):
+        TupleMutablePipe((1, [2, 3])).run(None)
+
+    # Mutating an attribute on an int subclass must be caught
+    class IntSubPipe(Pipeline):
+        def __init__(self, val):
+            self.val = val
+
+        @make_action_safe
+        def run(self, datapoint):
+            self.val.extra += 1
+            self.result_ = 1
+            return self
+
+    with pytest.raises(ValueError, match="did modify the parameters"):
+        IntSubPipe(_MutableIntSubclass(5)).run(None)
+
+
+def test_safe_optimize_detects_nested_non_param_attribute():
+    class InnerAlgo(Pipeline):
+        def __init__(self, a=1):
+            self.a = a
+
+    class OuterOpt(OptimizablePipeline):
+        opt: OptimizableParameter[int]
+
+        def __init__(self, opt=0, inner=cf(InnerAlgo())):
+            self.opt = opt
+            self.inner = inner
+
+        @make_optimize_safe
+        def self_optimize(self, dataset):
+            self.opt += 1
+            self.inner.result_ = "leaked"
+            return self
+
+    with pytest.raises(RuntimeError, match="changed class attributes that are not parameters"):
+        OuterOpt().self_optimize(DummyDataset())
+
+
+def test_get_results_evaluates_property_once():
+    calls = 0
+
+    class PropAlgo(Pipeline):
+        @property
+        def computed_(self):
+            nonlocal calls
+            calls += 1
+            return 42
+
+    algo = PropAlgo()
+    from tpcp._algorithm_utils import get_results, is_action_applied
+
+    assert is_action_applied(algo) is True
+    calls = 0
+    assert get_results(algo) == {"computed_": 42}
+    assert calls == 1
