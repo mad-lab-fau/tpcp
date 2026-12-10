@@ -41,7 +41,7 @@ from tpcp._utils._general import (
     _prefix_para_dict,
     _split_hyper_and_pure_parameters,
 )
-from tpcp._utils._score import _clone_parameter_dict, _optimize_and_score, _score
+from tpcp._utils._score import _isolate_non_tpcp_nested_targets, _optimize_and_score, _score
 from tpcp.exceptions import PotentialUserErrorWarning
 from tpcp.misc import iter_with_warning_error_context
 from tpcp.parallel import Parallel, _has_no_user_parallel_hooks, delayed
@@ -65,6 +65,14 @@ def _get_pure_parameter_names(pipeline, parameters: list[dict]) -> list[str]:
         for name in pure_parameters
         if name in explicit_pure or not any(name.startswith(f"{key}__") for key in grid_keys)
     ]
+
+
+def _clone_pipeline_with_best_params(pipeline: PipelineT, best_params: dict[str, Any]) -> PipelineT:
+    """Apply winning grid params to a fresh pipeline clone without mutating grid-supplied estimators."""
+    params_copy = dict(best_params)
+    best_pipeline = pipeline.clone()
+    _isolate_non_tpcp_nested_targets(best_pipeline, params_copy)
+    return best_pipeline.set_params(**params_copy).clone()
 
 
 class DummyOptimize(BaseOptimize[PipelineT, DatasetT]):
@@ -501,10 +509,7 @@ class GridSearch(BaseOptimize[PipelineT, DatasetT], Generic[PipelineT, DatasetT]
                 rank_prefix="rank__agg__",
                 score_prefix="agg__",
             )
-            # Clone best_params_ before set_params so nested updates cannot mutate grid-supplied estimators.
-            self.optimized_pipeline_ = (
-                self.pipeline.clone().set_params(**_clone_parameter_dict(self.best_params_)).clone()
-            )
+            self.optimized_pipeline_ = _clone_pipeline_with_best_params(self.pipeline, self.best_params_)
 
         self.gs_results_ = results
 
@@ -913,9 +918,8 @@ class GridSearchCV(
                 rank_prefix="rank__test__agg__",
                 score_prefix="mean__test__agg__",
             )
-            # Clone best_params_ before set_params so nested updates cannot mutate grid-supplied estimators.
             best_optimizer = Optimize(
-                self.pipeline.clone().set_params(**_clone_parameter_dict(self.best_params_)).clone(),
+                _clone_pipeline_with_best_params(self.pipeline, self.best_params_),
                 train_dataset_transform=self.train_dataset_transform,
                 safe_optimize=self.safe_optimize,
                 optimize_with_info=self.optimize_with_info,

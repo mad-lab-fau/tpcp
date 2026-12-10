@@ -371,17 +371,35 @@ def _isolate_composite_child(
     return _MISSING
 
 
+def _clone_targeted_named_steps(val: list[Any], targeted_names: set[str]) -> list[Any] | None:
+    new_list = None
+    for idx, entry in enumerate(val):
+        if isinstance(entry, tuple) and len(entry) >= 2 and entry[0] in targeted_names:
+            if new_list is None:
+                new_list = list(val)
+            new_list[idx] = (entry[0], clone(entry[1], safe=False), *entry[2:])
+    return new_list
+
+
 def _isolate_non_tpcp_subtree_params(
     boundary_prefix: str, parameters: dict[str, Any], cloned_param_keys: set[str]
 ) -> None:
-    """Clone parameter values passed under a non-tpcp estimator boundary when multiple keys target that subtree."""
+    """Clone only grid-supplied values under a non-tpcp boundary that deeper keys will actually mutate."""
     sub_prefix = f"{boundary_prefix}__"
     sub_keys = [k for k in parameters if k.startswith(sub_prefix)]
-    if len(sub_keys) <= 1:
+    nested_sub_keys = [k for k in sub_keys if "__" in k[len(sub_prefix) :]]
+    if not nested_sub_keys:
         return
+    targeted_names = {k[len(sub_prefix) :].split("__", 1)[0] for k in nested_sub_keys}
     for key in sub_keys:
-        if key not in cloned_param_keys and type(parameters[key]) not in _IMMUTABLE_ATOMIC_TYPES:
-            parameters[key] = clone(parameters[key], safe=False)
+        if key in cloned_param_keys or type(parameters[key]) in _IMMUTABLE_ATOMIC_TYPES:
+            continue
+        val = parameters[key]
+        if any(other.startswith(f"{key}__") for other in nested_sub_keys):
+            parameters[key] = clone(val, safe=False)
+            cloned_param_keys.add(key)
+        elif isinstance(val, list) and (new_list := _clone_targeted_named_steps(val, targeted_names)) is not None:
+            parameters[key] = new_list
             cloned_param_keys.add(key)
 
 
