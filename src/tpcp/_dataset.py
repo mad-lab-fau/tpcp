@@ -1,20 +1,135 @@
 """Base class for all datasets."""
 
+from __future__ import annotations
+
+import functools
 import warnings
-from collections.abc import Iterator, Sequence
+from collections import namedtuple
 from keyword import iskeyword
-from typing import Any, ClassVar, Generic, Self, TypeVar, cast, get_args, get_origin, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Self, TypeVar, cast, get_args, get_origin, overload
 
 import numpy as np
 import pandas as pd
 
-from tpcp._base import BaseTpcpObject, _recursive_validate, get_param_names
+from tpcp._base import (
+    _IMMUTABLE_ATOMIC_TYPES,
+    BaseTpcpObject,
+    _get_param_names_tuple,
+    _recursive_validate,
+    clone,
+    get_param_names,
+)
 from tpcp._hash import custom_hash
 from tpcp.exceptions import ValidationError
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
 
 DatasetT = TypeVar("DatasetT", bound="_Dataset")
 
 GroupLabelT = TypeVar("GroupLabelT", bound=tuple[str, ...])
+
+
+@functools.lru_cache(maxsize=256)
+def _get_group_label_namedtuple_cls(name: str, columns: tuple[str, ...]) -> type[tuple[Any, ...]]:
+    return namedtuple(name, columns, rename=True)
+
+
+def _get_group_label_meta(cls: type[_Dataset]) -> tuple[Any, tuple[str, ...] | None, str]:
+    """Return cached (group_label_type, label_fields, default_namedtuple_name) for a dataset class."""
+    cached = cls.__dict__.get("__tpcp_group_label_type_cache__")
+    if cached is not None:
+        return cached
+    group_label_type = None
+    for base in cls.__mro__:
+        for generic_base in getattr(base, "__orig_bases__", ()):
+            origin = get_origin(generic_base)
+            if isinstance(origin, type) and issubclass(origin, _Dataset) and (args := get_args(generic_base)):
+                group_label_type = args[0]
+                break
+        if group_label_type is not None:
+            break
+    label_fields = getattr(group_label_type, "_fields", None)
+    nt_name = group_label_type.__name__ if label_fields else cls.__name__ + "GroupLabel"
+    result = (group_label_type, label_fields, nt_name)
+    cls.__tpcp_group_label_type_cache__ = result
+    return result
+
+
+def _first_row_python_values(index: pd.DataFrame, cols: list[str]) -> tuple[Any, ...]:
+    """Return row 0 values for ``cols`` as Python scalars (matching ``DataFrame.itertuples``)."""
+    return tuple(v.item() if isinstance(v, np.generic) else v for v in (index[c].iloc[0] for c in cols))
+
+
+def _validate_groupby_cols_in_index(index: pd.DataFrame, cols: list[str], raw_groupby_cols: Any) -> None:
+    index_cols = index.columns
+    for c in cols:
+        if c not in index_cols:
+            raise KeyError(
+                f"You can only groupby columns that are part of the index columns ({list(index_cols)}) and not"
+                f" {raw_groupby_cols}"
+            )
+
+
+def _get_col_lists_if_no_na(
+    index: pd.DataFrame, cols: list[str], *, all_columns: bool = False
+) -> list[list[Any]] | None:
+    """Extract column values as Python lists if no grouping column contains NaN/NA."""
+    if all_columns:
+        arrays = list(index._iter_column_arrays())
+    else:
+        col_locs = [index.columns.get_loc(c) for c in cols]
+        # Handle duplicate column names safely by falling back to pandas
+        if any(not isinstance(loc, int) for loc in col_locs):
+            return None
+        arrays = [index._ixs(loc, axis=1)._values for loc in col_locs]
+    col_lists: list[list[Any]] = []
+    for arr in arrays:
+        if type(arr) is np.ndarray and arr.dtype.kind in ("i", "u", "b", "U", "S"):
+            col_lists.append(arr.tolist())
+            continue
+        if isinstance(arr, pd.arrays.StringArray) and hasattr(arr, "_ndarray"):
+            lst = arr._ndarray.tolist()
+            if all(type(v) is str for v in lst):
+                col_lists.append(lst)
+                continue
+            return None
+        if pd.isna(arr).any():
+            return None
+        col_lists.append(arr.tolist())
+    return col_lists
+
+
+def _compute_group_dict(
+    index: pd.DataFrame, cols: list[str], *, all_columns: bool = False
+) -> dict[tuple[Any, ...], list[int]] | None:
+    """Group row positions by column tuple values in first-occurrence order.
+
+    Returns None when any grouping column contains NaN/NA or unhashable values so callers can fall back to pandas.
+    """
+    col_lists = _get_col_lists_if_no_na(index, cols, all_columns=all_columns)
+    if col_lists is None:
+        return None
+    try:
+        groups: dict[tuple[Any, ...], list[int]] = {}
+        if len(col_lists) == 1:
+            for i, v in enumerate(col_lists[0]):
+                key = (v,)
+                pos = groups.get(key)
+                if pos is None:
+                    groups[key] = [i]
+                else:
+                    pos.append(i)
+        else:
+            for i, key in enumerate(zip(*col_lists, strict=True)):
+                pos = groups.get(key)
+                if pos is None:
+                    groups[key] = [i]
+                else:
+                    pos.append(i)
+    except TypeError:
+        return None
+    return groups
 
 
 class _Dataset(BaseTpcpObject, Generic[GroupLabelT]):
@@ -24,30 +139,32 @@ class _Dataset(BaseTpcpObject, Generic[GroupLabelT]):
     @property
     def index(self) -> pd.DataFrame:
         """Get index."""
-        # Before we do anything, we call manually trigger validation.
+        # Before we do anything, we manually trigger validation.
         # This is usually done by the `get_params` call, but for dataset classes there is a high chance that people
         # use the class without ever (explicitly or implicitly) calling `get_params`.
-        _recursive_validate(type(self))
+        cls = type(self)
+        if not cls.__dict__.get("__tpcp_validated_hidden__", False):
+            _recursive_validate(cls)
 
-        if self.subset_index is None:
-            # Note, in the past we recreated the index when ever there was a call to `self.index` and their was no
+        subset_index = self.subset_index
+        if subset_index is None:
+            # Note, in the past we recreated the index whenever there was a call to `self.index` and there was no
             # subset index.
             # To avoid unnecessary overhead and potential edgecases where the index creation is not deterministic (
             # i.e. the data on disc changes between calls), we now only create the index once.
             # This still doesn't solve the issues of having a non-deterministic index creation (still bad!),
             # but the errors that you are running into are hopefully less obscure.
-            self.subset_index = self._create_check_index()
+            subset_index = self._create_check_index()
+            self.subset_index = subset_index
 
-        group_label_type = self._get_group_label_type()
-        if (label_fields := getattr(group_label_type, "_fields", None)) and label_fields != (
-            index_cols := tuple(self.subset_index.columns)
-        ):
+        _, label_fields, _ = _get_group_label_meta(cls)
+        if label_fields is not None and label_fields != (index_cols := tuple(subset_index.columns)):
             raise ValueError(
                 f"The columns of the index ({index_cols}) must match the fields (in order!) of the group label "
                 f"named tuple ({label_fields}) provided as Generic to the dataset."
             )
 
-        return self.subset_index
+        return subset_index
 
     @classmethod
     def __custom_tpcp_validation__(cls):
@@ -82,8 +199,10 @@ class _Dataset(BaseTpcpObject, Generic[GroupLabelT]):
                   If the index is modified or a new index is created, this property does either not exist anymore or the
                   content is modified.
         """
-        copy_index = self.index.copy()
-        original_index_hash = copy_index.attrs.pop("__tpcp__index_is_unchanged")
+        index = self.index
+        original_index_hash = index.attrs["__tpcp__index_is_unchanged"]
+        copy_index = index.copy(deep=False)
+        copy_index.attrs = {k: v for k, v in index.attrs.items() if k != "__tpcp__index_is_unchanged"}
         return custom_hash(copy_index) == original_index_hash
 
     def _create_check_index(self):
@@ -152,10 +271,27 @@ class _Dataset(BaseTpcpObject, Generic[GroupLabelT]):
 
         For some examples and additional explanation see this :ref:`example <custom_dataset_basics>`.
         """
-        if getattr(group_label_type := self._get_group_label_type(), "_fields", None):
-            nd_tuple_name = group_label_type.__name__
-        else:
-            nd_tuple_name = type(self).__name__ + "GroupLabel"
+        index = self.index
+        all_columns = self.groupby_cols is None
+        cols = index.columns.to_list() if all_columns else _ensure_is_list(self.groupby_cols)
+        if not all_columns:
+            _validate_groupby_cols_in_index(index, cols, self.groupby_cols)
+        _, _, nd_tuple_name = _get_group_label_meta(type(self))
+        n_rows = len(index)
+        if n_rows == 0:
+            return []
+        nt_cls = _get_group_label_namedtuple_cls(nd_tuple_name, tuple(cols))
+        if n_rows == 1:
+            return [cast("GroupLabelT", nt_cls(*_first_row_python_values(index, cols)))]
+
+        col_lists = _get_col_lists_if_no_na(index, cols, all_columns=all_columns)
+        if col_lists is not None:
+            try:
+                if len(col_lists) == 1:
+                    return [cast("GroupLabelT", nt_cls(v)) for v in dict.fromkeys(col_lists[0])]
+                return [cast("GroupLabelT", nt_cls(*k)) for k in dict.fromkeys(zip(*col_lists, strict=True))]
+            except TypeError:
+                pass
 
         return list(self._get_unique_groups().to_frame().itertuples(index=False, name=nd_tuple_name))
 
@@ -181,7 +317,11 @@ class _Dataset(BaseTpcpObject, Generic[GroupLabelT]):
         The elements of the named tuple will have the same names as the groupby columns and will be in the same order.
         """
         self.assert_is_single_group("group")
-        return self.group_labels[0]
+        index = self.index
+        cols = index.columns.to_list() if self.groupby_cols is None else _ensure_is_list(self.groupby_cols)
+        _, _, nd_tuple_name = _get_group_label_meta(type(self))
+        nt_cls = _get_group_label_namedtuple_cls(nd_tuple_name, tuple(cols))
+        return cast("GroupLabelT", nt_cls(*_first_row_python_values(index, cols)))
 
     @property
     def group(self) -> GroupLabelT:
@@ -195,10 +335,13 @@ class _Dataset(BaseTpcpObject, Generic[GroupLabelT]):
 
     def index_as_tuples(self) -> list[GroupLabelT]:
         """Get all datapoint labels of the dataset (i.e. a list of the rows of the index as named tuples)."""
-        if getattr(group_label_type := self._get_group_label_type(), "_fields", None):
-            # If a generic is provided, we actually convert the named tuples.
-            return [group_label_type(*row) for row in self.index.itertuples(index=False)]
-        return list(self.index.itertuples(index=False, name=type(self).__name__ + "GroupLabel"))
+        index = self.index
+        group_label_type, label_fields, _ = _get_group_label_meta(type(self))
+        col_lists = [arr.tolist() for arr in index._iter_column_arrays()]
+        if label_fields:
+            return list(map(group_label_type, *col_lists))
+        nt_cls = _get_group_label_namedtuple_cls(type(self).__name__ + "GroupLabel", tuple(index.columns))
+        return cast("list[GroupLabelT]", list(map(nt_cls, *col_lists)))
 
     def __len__(self) -> int:
         """Get the length of the dataset.
@@ -206,7 +349,23 @@ class _Dataset(BaseTpcpObject, Generic[GroupLabelT]):
         This is equal to the number of rows in the index, if `self.groupby_cols=None`.
         Otherwise, it is equal to the number of unique groups.
         """
-        return len(self.group_labels)
+        index = self.index
+        all_columns = self.groupby_cols is None
+        cols = index.columns.to_list() if all_columns else _ensure_is_list(self.groupby_cols)
+        if not all_columns:
+            _validate_groupby_cols_in_index(index, cols, self.groupby_cols)
+        n_rows = len(index)
+        if n_rows <= 1:
+            return n_rows
+        if len(cols) == 1:
+            return int(index[cols[0]].nunique(dropna=False))
+        col_lists = _get_col_lists_if_no_na(index, cols, all_columns=all_columns)
+        if col_lists is not None:
+            try:
+                return len(set(zip(*col_lists, strict=True)))
+            except TypeError:
+                pass
+        return len(self._get_unique_groups())
 
     @property
     def shape(self) -> tuple[int]:
@@ -240,23 +399,80 @@ class _Dataset(BaseTpcpObject, Generic[GroupLabelT]):
 
     def _get_group_label_type(self):
         """Find the concrete group-label type in the dataset inheritance hierarchy."""
-        for cls in type(self).__mro__:
-            for generic_base in getattr(cls, "__orig_bases__", ()):
-                origin = get_origin(generic_base)
-                if isinstance(origin, type) and issubclass(origin, _Dataset) and (args := get_args(generic_base)):
-                    return args[0]
-        return None
+        return _get_group_label_meta(type(self))[0]
 
     def _get_unique_groups(self) -> pd.MultiIndex | pd.Index:
         return self.grouped_index.index.unique()
 
+    def _clone_with_overrides(self, **overrides: Any) -> Self:
+        """Clone dataset parameters while directly substituting overridden fields (e.g., ``subset_index``)."""
+        cls = type(self)
+        if (
+            cls.clone is not BaseTpcpObject.clone
+            or cls.set_params is not BaseTpcpObject.set_params
+            or cls.get_params is not BaseTpcpObject.get_params
+        ):
+            return self.clone().set_params(**overrides)
+
+        if not cls.__dict__.get("__tpcp_validated_hidden__", False):
+            _recursive_validate(cls)
+        valid_fields = _get_param_names_tuple(cls)
+        default_clone_param = getattr(cls.__clone_param__, "__func__", None) is BaseTpcpObject.__clone_param__.__func__
+        new_params: dict[str, Any] = {}
+        for name in valid_fields:
+            if name in overrides:
+                new_params[name] = overrides[name]
+            else:
+                val = getattr(self, name)
+                if default_clone_param:
+                    new_params[name] = val if type(val) in _IMMUTABLE_ATOMIC_TYPES else clone(val, safe=False)
+                else:
+                    new_params[name] = cls.__clone_param__(name, val)
+
+        new_object = cls(**new_params)
+        for name, param1 in new_params.items():
+            if getattr(new_object, name) is not param1:
+                raise RuntimeError(
+                    f"Cannot clone object {self}, as the constructor either does not set or modifies parameter {name}"
+                )
+        return new_object
+
     def __getitem__(self, subscript: int | Sequence[int] | np.ndarray | slice) -> Self:
         """Return a dataset object containing only the selected row indices of `self.group_labels`."""
-        multi_index = self._get_unique_groups()[subscript]
+        index = self.index
+        all_columns = self.groupby_cols is None
+        cols = index.columns.to_list() if all_columns else _ensure_is_list(self.groupby_cols)
+        if not all_columns:
+            _validate_groupby_cols_in_index(index, cols, self.groupby_cols)
+        groups = _compute_group_dict(index, cols, all_columns=all_columns)
+        if groups is not None:
+            group_positions = list(groups.values())
+            n_groups = len(group_positions)
+            if isinstance(subscript, (int, np.integer)):
+                idx = int(subscript)
+                if idx < 0:
+                    idx += n_groups
+                if idx < 0 or idx >= n_groups:
+                    raise IndexError(f"index {subscript} is out of bounds for axis 0 with size {n_groups}")
+                rows = group_positions[idx]
+                sub_df = (
+                    index.iloc[rows[0] : rows[0] + 1].reset_index(drop=True)
+                    if len(rows) == 1
+                    else index.iloc[rows].reset_index(drop=True)
+                )
+                return self._clone_with_overrides(subset_index=sub_df)
+            pos_arr = np.empty(n_groups, dtype=object)
+            pos_arr[:] = group_positions
+            selected = pos_arr[subscript]
+            rows = selected if isinstance(selected, list) else [r for grp in selected for r in grp]
+            return self._clone_with_overrides(subset_index=index.iloc[rows].reset_index(drop=True))
+
+        grouped_index = self.grouped_index
+        multi_index = grouped_index.index.unique()[subscript]
         if not isinstance(multi_index, pd.Index):
             multi_index = [multi_index]
 
-        return self.clone().set_params(subset_index=self.grouped_index.loc[multi_index].reset_index(drop=True))
+        return self._clone_with_overrides(subset_index=grouped_index.loc[multi_index].reset_index(drop=True))
 
     def groupby(self, groupby_cols: list[str] | str | None) -> Self:
         """Return a copy of the dataset grouped by the specified columns.
@@ -271,12 +487,14 @@ class _Dataset(BaseTpcpObject, Generic[GroupLabelT]):
             None (no grouping) or a valid subset of the columns available in the dataset index.
 
         """
-        grouped_ds = self.clone().set_params(groupby_cols=groupby_cols)
-        # Get grouped index to raise an error here, in case the `groupby_cols` are invalid.
-        _ = grouped_ds.grouped_index
+        grouped_ds = self._clone_with_overrides(groupby_cols=groupby_cols)
+        # Validate groupby_cols against the materialized index (matching previous grouped_index check).
+        index = grouped_ds.index
+        cols = index.columns.to_list() if grouped_ds.groupby_cols is None else _ensure_is_list(grouped_ds.groupby_cols)
+        _validate_groupby_cols_in_index(index, cols, grouped_ds.groupby_cols)
         return grouped_ds
 
-    def get_subset(
+    def get_subset(  # noqa: C901, PLR0912
         self,
         *,
         group_labels: list[tuple[str, ...]] | None = None,
@@ -319,42 +537,57 @@ class _Dataset(BaseTpcpObject, Generic[GroupLabelT]):
             raise ValueError("Only one of `group_labels`, `selected_keys`, `index`, `bool_map` or kwarg can be set!")
 
         if group_labels is not None:
-            group_arity = len(self._get_groupby_columns())
+            ds_index = self.index
+            all_columns = self.groupby_cols is None
+            cols = ds_index.columns.to_list() if all_columns else _ensure_is_list(self.groupby_cols)
+            if not all_columns:
+                _validate_groupby_cols_in_index(ds_index, cols, self.groupby_cols)
+            group_arity = len(cols)
             if any(not isinstance(label, tuple) or len(label) != group_arity for label in group_labels):
                 raise ValueError(f"group_labels must contain tuples with {group_arity} entries each.")
+            groups = _compute_group_dict(ds_index, cols, all_columns=all_columns)
+            if groups is not None:
+                rows: list[int] = []
+                for label in group_labels:
+                    rows.extend(groups[label])
+                return self._clone_with_overrides(subset_index=ds_index.iloc[rows].reset_index(drop=True))
             grouped_index = self.grouped_index
             # A one-column grouped index is a pandas Index of scalars, while group labels are one-item tuples.
             locator = (
                 group_labels if isinstance(grouped_index.index, pd.MultiIndex) else [label[0] for label in group_labels]
             )
-            return self.clone().set_params(subset_index=grouped_index.loc[locator, :].reset_index(drop=True))
+            return self._clone_with_overrides(subset_index=grouped_index.loc[locator, :].reset_index(drop=True))
 
         if index is not None:
             if len(index) == 0:
                 raise ValueError("Provided index is not formatted correctly. Make sure it is not empty!")
 
-            return self.clone().set_params(subset_index=index.reset_index(drop=True))
+            return self._clone_with_overrides(subset_index=index.reset_index(drop=True))
 
         if bool_map is not None:
-            if len(bool_map) != self.index.shape[0]:
-                raise ValueError(f"Parameter bool_map must have length {self.index.shape[0]} but has {len(bool_map)}!")
+            ds_index = self.index
+            if len(bool_map) != ds_index.shape[0]:
+                raise ValueError(f"Parameter bool_map must have length {ds_index.shape[0]} but has {len(bool_map)}!")
 
-            return self.clone().set_params(subset_index=self.index[bool_map].reset_index(drop=True))
+            return self._clone_with_overrides(subset_index=ds_index[bool_map].reset_index(drop=True))
 
         if len(kwargs) > 0:
+            ds_index = self.index
             cleaned_kwargs = cast("dict[str, list[str]]", {k: _ensure_is_list(v) for k, v in kwargs.items()})
 
             # Check if all values are actually in their respective columns.
             # This is not strictly required, but avoids user error
-            _assert_all_in_df(self.index, cleaned_kwargs)
+            _assert_all_in_df(ds_index, cleaned_kwargs)
 
-            subset_index = self.index.loc[
-                self.index[list(cleaned_kwargs.keys())].isin(cleaned_kwargs).all(axis=1)
-            ].reset_index(drop=True)
+            mask = None
+            for col_name, allowed in cleaned_kwargs.items():
+                col_mask = ds_index[col_name].isin(allowed)
+                mask = col_mask if mask is None else (mask & col_mask)
+            subset_index = ds_index.loc[mask].reset_index(drop=True)
             if len(subset_index) == 0:
                 raise KeyError(f"No datapoint in the dataset matched the following filter: {cleaned_kwargs}")
 
-            return self.clone().set_params(subset_index=subset_index)
+            return self._clone_with_overrides(subset_index=subset_index)
 
         raise ValueError(
             "At least one of `group_labels`, `selected_keys`, `index`, `bool_map` or kwarg must not be None!"
@@ -401,7 +634,25 @@ class _Dataset(BaseTpcpObject, Generic[GroupLabelT]):
 
     def __iter__(self) -> Iterator[Self]:
         """Return generator object containing a subset for every combination up to and including the selected level."""
-        return (self.__getitem__(i) for i in range(self.shape[0]))
+        index = self.index
+        all_columns = self.groupby_cols is None
+        cols = index.columns.to_list() if all_columns else _ensure_is_list(self.groupby_cols)
+        if not all_columns:
+            _validate_groupby_cols_in_index(index, cols, self.groupby_cols)
+        groups = _compute_group_dict(index, cols, all_columns=all_columns)
+        if groups is not None:
+            for rows in groups.values():
+                sub_df = (
+                    index.iloc[rows[0] : rows[0] + 1].reset_index(drop=True)
+                    if len(rows) == 1
+                    else index.iloc[rows].reset_index(drop=True)
+                )
+                yield self._clone_with_overrides(subset_index=sub_df)
+            return
+
+        grouped_index = self.grouped_index
+        for group_key in grouped_index.index.unique():
+            yield self._clone_with_overrides(subset_index=grouped_index.loc[[group_key]].reset_index(drop=True))
 
     def iter_level(self, level: str) -> Iterator[Self]:
         """Return generator object containing a subset for every category from the selected level.
@@ -423,6 +674,32 @@ class _Dataset(BaseTpcpObject, Generic[GroupLabelT]):
 
         return (self.get_subset(**{level: category}) for category in self.index[level].unique())
 
+    def _has_single_group_for_cols(self, cols: list[str], raw_groupby_cols: Any) -> bool:
+        index = self.index
+        _validate_groupby_cols_in_index(index, cols, raw_groupby_cols)
+        n_rows = len(index)
+        if n_rows <= 1:
+            return n_rows == 1
+        for c in cols:
+            s = index[c]
+            arr = s._values
+            if isinstance(arr, pd.arrays.StringArray) and hasattr(arr, "_ndarray"):
+                vals = arr._ndarray.tolist()
+                first = vals[0]
+                if type(first) is str:
+                    if not all(v == first for v in vals):
+                        return False
+                    continue
+            if pd.isna(arr).all():
+                continue
+            if pd.isna(arr).any():
+                return False
+            vals = arr.tolist()
+            first = vals[0]
+            if not all(v == first for v in vals):
+                return False
+        return True
+
     def is_single(self, groupby_cols: str | list[str] | None) -> bool:
         """Return True if index contains only one row/group with the given groupby settings.
 
@@ -435,11 +712,15 @@ class _Dataset(BaseTpcpObject, Generic[GroupLabelT]):
             None (no grouping) or a valid subset of the columns available in the dataset index.
 
         """
-        return len(self.groupby(groupby_cols)) == 1
+        index = self.index
+        cols = index.columns.to_list() if groupby_cols is None else _ensure_is_list(groupby_cols)
+        return self._has_single_group_for_cols(cols, groupby_cols)
 
     def is_single_group(self) -> bool:
         """Return True if index contains only one group."""
-        return len(self) == 1
+        index = self.index
+        cols = index.columns.to_list() if self.groupby_cols is None else _ensure_is_list(self.groupby_cols)
+        return self._has_single_group_for_cols(cols, self.groupby_cols)
 
     def assert_is_single(self, groupby_cols: str | list[str] | None, property_name) -> None:
         """Raise error if index does contain more than one group/row with the given groupby settings.

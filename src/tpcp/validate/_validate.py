@@ -215,7 +215,7 @@ def validate(
         pipeline.clone(),
         dataset,
         scoring,
-        pipeline.get_params(),
+        None,
         return_data_labels=True,
         return_times=True,
     )

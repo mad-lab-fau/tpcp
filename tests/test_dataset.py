@@ -997,3 +997,24 @@ class TestIdentifyUnchanged:
         assert ds[0].index_is_unchanged is False
         assert ds.get_subset(A=1).index_is_unchanged is False
         assert ds.get_subset(index=ds.index.iloc[:-1]).index_is_unchanged is False
+
+
+def test_dataset_handles_nans_duplicates_and_negative_indexing():
+    df_with_nan = pd.DataFrame({"g": ["a", "a", np.nan, np.nan, "b"], "v": [1, 2, 3, 4, 5]})
+    ds = Dataset(subset_index=df_with_nan, groupby_cols="g")
+    assert len(ds) == 3
+    assert len(ds.group_labels) == 3
+    assert len(list(ds)) == 3
+    assert ds[-1].group_label == ("b",)
+    assert len(ds[1:3]) == 2
+    assert len(ds[np.array([True, False, True])]) == 2
+
+    df_dups = pd.DataFrame({"a": ["x", "x", "y"], "b": [1, 1, 2]})
+    ds_dups = Dataset(subset_index=df_dups)
+    assert len(ds_dups) == 2
+    assert len(list(ds_dups)) == 2
+    assert len(ds_dups[0].index) == 2
+
+    # Native Python int scalars in group_label (JSON-serializable)
+    assert type(ds_dups[0].group_label.b) is int
+    assert type(ds_dups.group_labels[0].b) is int
