@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## [3.7.0] - 2026-12-10
+
 ### Added
 
 - Added `BaseTpcpObject.reset()` and `tpcp.reset()` to obtain a fresh copy of an algorithm or pipeline for inference
