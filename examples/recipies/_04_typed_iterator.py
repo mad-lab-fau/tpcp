@@ -121,6 +121,32 @@ iterator.raw_results_
 # While this version of the code required a couple more lines, it is much easier to understand and reason about.
 # It clearly separates the configuration from the actual code and the core pipeline code is much cleaner.
 #
+# Applying one aggregation to every field
+# ---------------------------------------
+# The named aggregation above sums ``result_1`` and leaves the other fields
+# as lists. What if we want to count the values set for *each* field?
+# We can pass one function as ``aggregations``. When we access ``results_``,
+# the iterator calls it once per field with the field name and all raw
+# results. We use ``filter_iterator_results`` to skip entries that still
+# hold ``TypedIterator.NULL_VALUE`` for that field.
+
+
+def count_values(field_name, raw_results):
+    return len(TypedIterator.filter_iterator_results(raw_results, field_name))
+
+
+counter = TypedIterator[int, ResultType](ResultType, aggregations=count_values)
+for d, r in counter.iterate(data):
+    r.result_1 = d * 3
+    if d % 2 == 0:
+        r.result_2 = r.result_1 * 2
+
+# %%
+# We set ``result_1`` for all five inputs and ``result_2`` for the two even
+# inputs. We never set ``result_3``, so its count is zero.
+print(counter.results_)
+
+# %%
 # A real-world example
 # --------------------
 # Below we apply this pattern to a pipeline that iterates over an actual dataset.
@@ -297,11 +323,11 @@ custom_iterator.results_.n_samples
 #
 # Additional Aggregators
 # ++++++++++++++++++++++
-# We allow to pass additional aggregators to the iterator that have names that are not part of the result type.
-# This allows to perform additional aggregations.
-# They work as before, but the aggregation results are not available on the result object, but rather as raw dictionary
-# via the ``additional_results_`` attribute.
-# We show that below with the section iterator we defined above.
+# The section iterator records ``n_samples`` for each section. We also want
+# the total across all sections. We use a named aggregation here because
+# a single callable only runs for fields declared in the result dataclass.
+# Since ``sum_n_samples`` is not a field of ``SimpleResultType``, the iterator
+# stores the total in the ``additional_results_`` dictionary.
 aggregations = [
     ("sum_n_samples", lambda results: sum(r.result.n_samples for r in results))
 ]

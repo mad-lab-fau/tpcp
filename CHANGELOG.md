@@ -8,19 +8,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `BaseTypedIterator` and `TypedIterator` accept a single `aggregations` callable. It receives each dataclass
-  field name and the full raw results, including unset entries, and returns the aggregated value for that field.
+- To apply the same aggregation rule to every result field, pass a single callable as `aggregations` to
+  `TypedIterator` or `BaseTypedIterator`. For example, you can count how many values were set for each field
+  without registering a separate function for each one. The callable receives the field name and all raw
+  iteration results, including unset entries. Named aggregations and the default list output are unchanged.
+  (https://github.com/mad-lab-fau/tpcp/pull/178)
 
 ### Fixed
 
-- Starting a new main iteration clears the cached `additional_results_` along with `results_`.
+- When reusing a `TypedIterator` or a `BaseTypedIterator` subclass, reading `additional_results_` before
+  `results_` could return values from the previous run. This dictionary holds named aggregations whose names
+  are absent from the result dataclass. Starting a new main iteration now clears both caches.
+  (https://github.com/mad-lab-fau/tpcp/pull/178)
 
 ### Breaking
 
-- The protected `BaseTypedIterator._get_default_agg` subclass hook has been removed as an approved compatibility
-  change. Move custom defaults into an `aggregations` callable accepting `(field_name, raw_results)`. To combine
-  custom defaults with named overrides or additional aggregations, supply the existing named sequence with an
-  explicit function for each field that needs a custom default.
+- **For iterator subclass authors**, `BaseTypedIterator` no longer calls the removed `_get_default_agg` hook.
+  If your subclass overrode it, fields without a named aggregation now produce lists. To keep your custom
+  behavior, pass a callable that returns the aggregated value for each `(field_name, raw_results)` pair.
+  If you also need named overrides or additional results, use the named sequence and register an explicit
+  aggregation for each field that needs one.
+  (https://github.com/mad-lab-fau/tpcp/pull/178)
 
 ## [3.7.0] - 2026-12-10
 
