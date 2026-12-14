@@ -20,6 +20,27 @@ class TypedIteratorResultTuple(NamedTuple, Generic[InputTypeT, ResultT]):
     iteration_context: dict[str, Any]
 
 
+def collect_iterator_results(
+    data_type: type[DataclassT], raw_results: list[TypedIteratorResultTuple[InputTypeT, DataclassT]]
+) -> dict[str, list[Any]]:
+    """Collect the values of each result field in iteration order.
+
+    Parameters
+    ----------
+    data_type
+        The result dataclass supplied to the iterator.
+    raw_results
+        The iterator's raw result tuples.
+
+    Returns
+    -------
+    dict
+        One list per dataclass field. Unset entries retain their ``NULL_VALUE`` placeholder so that positions
+        match across fields. An empty iteration produces an empty list for each field.
+    """
+    return {field.name: [getattr(row.result, field.name) for row in raw_results] for field in fields(data_type)}
+
+
 class _NotSet:
     def __repr__(self) -> str:
         return "NOT_SET"
@@ -51,9 +72,10 @@ class BaseTypedIterator(Algorithm, Generic[InputTypeT, DataclassT]):
         ``results_``. Fields without a named function collect their values into lists, including ``NULL_VALUE``
         entries. Names outside the result dataclass are available through ``additional_results_``.
 
-        A single callable receives ``(field_name, raw_results_)`` once per dataclass field when the results are
-        aggregated. Its return value is stored in the corresponding field of ``results_``. The callable receives
-        the full list of raw result tuples, including rows with ``NULL_VALUE`` for the field.
+        A single callable receives ``(data_type, raw_results_)`` once when either result attribute is first
+        accessed. Return a dictionary with a key for every field of ``data_type``. Values can have any type.
+        Matching keys populate the dataclass instance in ``results_``. Extra keys populate ``additional_results_``.
+        Use :func:`~tpcp.misc.collect_iterator_results` to group the raw values by field before aggregating them.
     NULL_VALUE
         (Class attribute) The value that is used to initialize the result dataclass and will remain in the results, if
         no result was for a specific attribute in one or more iterations.
@@ -71,8 +93,7 @@ class BaseTypedIterator(Algorithm, Generic[InputTypeT, DataclassT]):
         Each field holds its aggregated value or a list of values if it has no configured aggregation.
         The results can only be accessed once the iteration is done.
     additional_results_
-        A dictionary with additional results that were created by aggregators with names not present in the result
-        dataclass.
+        A dictionary of aggregated values whose names are absent from the result dataclass.
     raw_results_
         List of all results as ``TypedIteratorResultTuple`` instances.
         This is the input to the aggregation functions.
@@ -90,10 +111,8 @@ class BaseTypedIterator(Algorithm, Generic[InputTypeT, DataclassT]):
     Notes
     -----
     The protected ``_get_default_agg`` hook has been removed. Subclasses that overrode it should pass a callable
-    as ``aggregations`` to ``super().__init__``. The callable implements the former per-field default by accepting
-    both the field name and the raw results directly. If the subclass also accepts named overrides or additional
-    aggregations, it can supply a sequence containing those entries and a named function for every field that
-    needs the former default.
+    as ``aggregations`` to ``super().__init__``. Apply the former per-field logic to the items returned by
+    :func:`~tpcp.misc.collect_iterator_results` and return the resulting dictionary.
 
     Under the hood, the iterator supports having multiple iterations at the same time by providing an ``iteration_name``
     to the ``_iterate`` method.
@@ -115,7 +134,8 @@ class BaseTypedIterator(Algorithm, Generic[InputTypeT, DataclassT]):
     _raw_results: list[IteratorResult]
     data_type: type[DataclassT]
     aggregations: (
-        Sequence[tuple[str, Callable[[list[IteratorResult]], Any]]] | Callable[[str, list[IteratorResult]], Any]
+        Sequence[tuple[str, Callable[[list[IteratorResult]], Any]]]
+        | Callable[[type[DataclassT], list[IteratorResult]], dict[str, Any]]
     )
 
     _result_fields: set[str]
@@ -131,7 +151,7 @@ class BaseTypedIterator(Algorithm, Generic[InputTypeT, DataclassT]):
         self,
         data_type: type[DataclassT],
         aggregations: Sequence[tuple[str, Callable[[list[IteratorResult]], Any]]]
-        | Callable[[str, list[IteratorResult]], Any] = cf([]),
+        | Callable[[type[DataclassT], list[IteratorResult]], dict[str, Any]] = cf([]),
     ) -> None:
         self.data_type = data_type
         self.aggregations = aggregations
@@ -263,13 +283,24 @@ class BaseTypedIterator(Algorithm, Generic[InputTypeT, DataclassT]):
 
     def _agg_result(self, raw_results: list[IteratorResult]) -> tuple[dict[str, Any], dict[str, Any]]:
         aggregation_spec = self.aggregations
-        result_fields = fields(self.data_type)
         if callable(aggregation_spec):
-            return {field.name: aggregation_spec(field.name, raw_results) for field in result_fields}, {}
+            aggregated = aggregation_spec(self.data_type, raw_results)
+            if not isinstance(aggregated, dict):
+                raise TypeError("The aggregation callable must return a dictionary.")
+            additional = aggregated.copy()
+            results = {}
+            for field in fields(self.data_type):
+                if field.name not in additional:
+                    raise ValueError(f"The aggregation callable omitted the result field {field.name!r}.")
+                results[field.name] = additional.pop(field.name)
+            return results, additional
+
+        if not aggregation_spec:
+            return collect_iterator_results(self.data_type, raw_results), {}
 
         aggregations = dict(aggregation_spec)
         agg_results = {}
-        for field in result_fields:
+        for field in fields(self.data_type):
             name = field.name
             if name in aggregations:
                 values = aggregations.pop(name)(raw_results)
@@ -326,9 +357,10 @@ class TypedIterator(BaseTypedIterator[InputTypeT, DataclassT], Generic[InputType
         ``results_``. Fields without a named function collect their values into lists, including ``NULL_VALUE``
         entries. Names outside the result dataclass are available through ``additional_results_``.
 
-        A single callable receives ``(field_name, raw_results_)`` once per dataclass field when the results are
-        aggregated. Its return value is stored in the corresponding field of ``results_``. The callable receives
-        the full list of raw result tuples, including rows with ``NULL_VALUE`` for the field.
+        A single callable receives ``(data_type, raw_results_)`` once when either result attribute is first
+        accessed. Return a dictionary with a key for every field of ``data_type``. Values can have any type.
+        Matching keys populate the dataclass instance in ``results_``. Extra keys populate ``additional_results_``.
+        Use :func:`~tpcp.misc.collect_iterator_results` to group the raw values by field before aggregating them.
     NULL_VALUE
         (Class attribute) The value that is used to initialize the result dataclass and will remain in the results, if
         no result was for a specific attribute in one or more iterations.
@@ -346,8 +378,7 @@ class TypedIterator(BaseTypedIterator[InputTypeT, DataclassT], Generic[InputType
         Each field holds its aggregated value or a list of values if it has no configured aggregation.
         The results can only be accessed once the iteration is done.
     additional_results_
-        A dictionary with additional results that were created by aggregators with names not present in the result
-        dataclass.
+        A dictionary of aggregated values whose names are absent from the result dataclass.
     raw_results_
         List of all results as ``TypedIteratorResultTuple`` instances.
         This is the input to the aggregation functions.

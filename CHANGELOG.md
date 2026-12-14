@@ -8,11 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- To apply the same aggregation rule to every result field, pass a single callable as `aggregations` to
-  `TypedIterator` or `BaseTypedIterator`. For example, you can count how many values were set for each field
-  without registering a separate function for each one. The callable receives the field name and all raw
-  iteration results, including unset entries. Named aggregations and the default list output are unchanged.
-  (https://github.com/mad-lab-fau/tpcp/pull/178)
+- `TypedIterator` and `BaseTypedIterator` accept a single `aggregations` callable that receives
+  `(data_type, raw_results)` once per aggregation. Return a dictionary with a key for each result field.
+  Matching keys populate `results_` and extra keys populate `additional_results_`. Values can have any type.
+  Use `tpcp.misc.collect_iterator_results(data_type, raw_results)` to collect a list per field before applying
+  your own aggregation. Named aggregations and default list output are unchanged.
+  (https://github.com/mad-lab-fau/tpcp/pull/178, https://github.com/mad-lab-fau/tpcp/pull/179)
 
 ### Fixed
 
@@ -25,10 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **For iterator subclass authors**, `BaseTypedIterator` no longer calls the removed `_get_default_agg` hook.
   If your subclass overrode it, fields without a named aggregation now produce lists. To keep your custom
-  behavior, pass a callable that returns the aggregated value for each `(field_name, raw_results)` pair.
-  If you also need named overrides or additional results, use the named sequence and register an explicit
-  aggregation for each field that needs one.
-  (https://github.com/mad-lab-fau/tpcp/pull/178)
+  behavior, pass an `aggregations` callable that applies the former default to each field in
+  `collect_iterator_results(data_type, raw_results)` and returns the resulting dictionary.
+  (https://github.com/mad-lab-fau/tpcp/pull/178, https://github.com/mad-lab-fau/tpcp/pull/179)
 
 ## [3.7.0] - 2026-12-10
 

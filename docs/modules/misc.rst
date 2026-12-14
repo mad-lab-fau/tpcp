@@ -26,6 +26,7 @@ Functions
     :toctree: generated/misc
     :template: function.rst
 
+    collect_iterator_results
     custom_hash
     classproperty
     iter_with_warning_error_context
