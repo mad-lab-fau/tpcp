@@ -64,6 +64,46 @@ def test_simple_with_agg():
     assert iterator.results_.result_3 == [3, 6, 9]
 
 
+def test_callable_aggregation_receives_all_raw_results_for_each_field():
+    rt = make_dataclass("ResultType", ["measured", "unset"])
+    calls = []
+
+    def aggregate(field_name, raw_results):
+        calls.append((field_name, raw_results))
+        return tuple(getattr(row.result, field_name) for row in raw_results)
+
+    iterator = TypedIterator(rt, aggregations=aggregate)
+    for item, result in iterator.iterate([3, 5]):
+        if item == 3:
+            result.measured = item * 2
+
+    assert calls == []
+    assert iterator.additional_results_ == {}
+    assert iterator.results_.measured == (6, iterator.NULL_VALUE)
+    assert iterator.results_.unset == (iterator.NULL_VALUE, iterator.NULL_VALUE)
+    assert [field_name for field_name, _ in calls] == ["measured", "unset"]
+    assert all(raw_results is iterator.raw_results_ for _, raw_results in calls)
+
+
+@pytest.mark.parametrize("clone", [False, True], ids=["reuse", "clone"])
+def test_callable_aggregation_runs_on_fresh_results(clone):
+    rt = make_dataclass("ResultType", ["value"])
+
+    def aggregate(field_name, raw_results):
+        return sum(row.result for row in TypedIterator.filter_iterator_results(raw_results, field_name))
+
+    iterator = TypedIterator(rt, aggregations=aggregate)
+    for item, result in iterator.iterate([1, 2]):
+        result.value = item
+    assert iterator.results_.value == 3
+
+    next_iterator = iterator.clone() if clone else iterator
+    for item, result in next_iterator.iterate([42]):
+        result.value = item
+    assert next_iterator.additional_results_ == {}
+    assert next_iterator.results_.value == 42
+
+
 def test_warning_incomplete_iterate():
     rt = make_dataclass("ResultType", ["result_1", "result_2", "result_3"])
     iterator = TypedIterator(rt)
@@ -166,6 +206,14 @@ def test_additional_aggregations():
     assert iterator.results_.result_3 == [3, 6, 9]
 
     assert iterator.additional_results_["additional_results"] == iterator.results_.result_2 + len(data)
+
+    for i, r in iterator.iterate([4]):
+        r.result_1 = i - 1
+        r.result_2 = i * 2
+        r.result_3 = i * 3
+
+    assert iterator.additional_results_ == {"additional_results": 9}
+    assert iterator.results_ == rt(result_1=4, result_2=8, result_3=[12])
 
 
 def test_typed_iterator_handwritten_kwonly_init():

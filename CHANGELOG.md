@@ -6,6 +6,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Added
+
+- `BaseTypedIterator` and `TypedIterator` accept a single `aggregations` callable. It receives each dataclass
+  field name and the full raw results, including unset entries, and returns the aggregated value for that field.
+
+### Fixed
+
+- Starting a new main iteration clears the cached `additional_results_` along with `results_`.
+
+### Breaking
+
+- The protected `BaseTypedIterator._get_default_agg` subclass hook has been removed as an approved compatibility
+  change. Move custom defaults into an `aggregations` callable accepting `(field_name, raw_results)`. To combine
+  custom defaults with named overrides or additional aggregations, supply the existing named sequence with an
+  explicit function for each field that needs a custom default.
+
 ## [3.7.0] - 2026-12-10
 
 ### Added
