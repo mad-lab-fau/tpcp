@@ -91,7 +91,7 @@ class BaseTypedIterator(Algorithm, Generic[InputTypeT, DataclassT]):
         This is an instance of the provided custom result type (``data_type``).
         This makes it easy to access the individual result attributes.
         Each field holds its aggregated value or a list of values if it has no configured aggregation.
-        The results can only be accessed once the iteration is done.
+        Read the results after iteration finishes. Accessing them earlier can cache incomplete results.
     additional_results_
         A dictionary of aggregated values whose names are absent from the result dataclass.
     raw_results_
@@ -101,12 +101,12 @@ class BaseTypedIterator(Algorithm, Generic[InputTypeT, DataclassT]):
         to check for it or ``filter_iterator_results(raw_results_, field_name)`` to collect the set values
         for a field with their iteration metadata.
     done_
-        A dictionary indicating of a specific iterator is done.
+        A dictionary indicating whether each iteration has finished.
         This usually only has the key ``__main__`` for the main iteration triggered by ``iterate``.
         However, subclasses can define nested iterations with more complex logic.
         The value will be ``True`` if the respective iteration is done, ``False`` if it is currently running and
         missing if it was never started.
-        If the main iterator is not done, but you try to access the results, an error will be raised.
+        Reading ``raw_results_`` while the main iteration is in progress emits a warning.
 
     Notes
     -----
@@ -168,10 +168,7 @@ class BaseTypedIterator(Algorithm, Generic[InputTypeT, DataclassT]):
         Parameters
         ----------
         iterable
-            The iterable to iterate over.
-            Note, that the iterable is expected to yield a tuple of the form `(unique_iteration_id, value)` for each
-            iteration.
-            The iteration id is used internally to keep track of what results belong to which iteration.
+            Any iterable. Each item is stored unchanged as the input of its raw result tuple.
         iteration_name
             The name of the iteration.
             This is an advanced feature and should only be used if you want to have multiple nested iterations.
@@ -376,7 +373,7 @@ class TypedIterator(BaseTypedIterator[InputTypeT, DataclassT], Generic[InputType
         This is an instance of the provided custom result type (``data_type``).
         This makes it easy to access the individual result attributes.
         Each field holds its aggregated value or a list of values if it has no configured aggregation.
-        The results can only be accessed once the iteration is done.
+        Read the results after iteration finishes. Accessing them earlier can cache incomplete results.
     additional_results_
         A dictionary of aggregated values whose names are absent from the result dataclass.
     raw_results_
@@ -386,12 +383,12 @@ class TypedIterator(BaseTypedIterator[InputTypeT, DataclassT], Generic[InputType
         to check for it or ``filter_iterator_results(raw_results_, field_name)`` to collect the set values
         for a field with their iteration metadata.
     done_
-        A dictionary indicating of a specific iterator is done.
+        A dictionary indicating whether each iteration has finished.
         This usually only has the key ``__main__`` for the main iteration triggered by ``iterate``.
         However, subclasses can define nested iterations with more complex logic.
         The value will be ``True`` if the respective iteration is done, ``False`` if it is currently running and
         missing if it was never started.
-        If the main iterator is not done, but you try to access the results, an error will be raised.
+        Reading ``raw_results_`` while the main iteration is in progress emits a warning.
 
     Examples
     --------
