@@ -155,12 +155,12 @@ for d, r in counter.iterate(data):
 # any type. The iterator uses the matching keys to build ``results_``.
 # Here the counts are five for all inputs, two for the even inputs and
 # zero for the field we never set.
-print(counter.results_)
+counter.results_
 
 # %%
 # The iterator puts extra keys in ``additional_results_``. Our function
 # added ``n_iterations``, which is not a field of ``ResultType``.
-print(counter.additional_results_)
+counter.additional_results_
 
 # %%
 # A real-world example
