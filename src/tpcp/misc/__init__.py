@@ -2,7 +2,12 @@
 
 from tpcp._hash import custom_hash
 from tpcp.misc._class_utils import classproperty, set_defaults
-from tpcp.misc._typed_iterator import BaseTypedIterator, TypedIterator, TypedIteratorResultTuple
+from tpcp.misc._typed_iterator import (
+    BaseTypedIterator,
+    TypedIterator,
+    TypedIteratorResultTuple,
+    collect_iterator_results,
+)
 from tpcp.misc._warning_error_context import (
     WarningErrorContext,
     WarningErrorContextRecord,
@@ -18,6 +23,7 @@ __all__ = [
     "WarningErrorContext",
     "WarningErrorContextRecord",
     "classproperty",
+    "collect_iterator_results",
     "custom_hash",
     "iter_with_warning_error_context",
     "print_with_context",

@@ -4,7 +4,7 @@ from dataclasses import fields, make_dataclass
 
 import pytest
 
-from tpcp.misc import TypedIterator
+from tpcp.misc import TypedIterator, collect_iterator_results
 
 
 def test_error_wrong_type():
@@ -64,13 +64,14 @@ def test_simple_with_agg():
     assert iterator.results_.result_3 == [3, 6, 9]
 
 
-def test_callable_aggregation_receives_all_raw_results_for_each_field():
+def test_callable_aggregation_splits_results_once_without_modifying_returned_dict():
     rt = make_dataclass("ResultType", ["measured", "unset"])
     calls = []
+    summary = {"measured": object(), "unset": None, "count": 2}
 
-    def aggregate(field_name, raw_results):
-        calls.append((field_name, raw_results))
-        return tuple(getattr(row.result, field_name) for row in raw_results)
+    def aggregate(data_type, raw_results):
+        calls.append((data_type, raw_results))
+        return summary
 
     iterator = TypedIterator(rt, aggregations=aggregate)
     for item, result in iterator.iterate([3, 5]):
@@ -78,19 +79,61 @@ def test_callable_aggregation_receives_all_raw_results_for_each_field():
             result.measured = item * 2
 
     assert calls == []
-    assert iterator.additional_results_ == {}
-    assert iterator.results_.measured == (6, iterator.NULL_VALUE)
-    assert iterator.results_.unset == (iterator.NULL_VALUE, iterator.NULL_VALUE)
-    assert [field_name for field_name, _ in calls] == ["measured", "unset"]
-    assert all(raw_results is iterator.raw_results_ for _, raw_results in calls)
+    assert iterator.additional_results_ == {"count": 2}
+    assert iterator.results_ == rt(summary["measured"], None)
+    assert set(summary) == {"measured", "unset", "count"}
+    assert len(calls) == 1
+    assert calls[0][0] is rt
+    assert calls[0][1] is iterator.raw_results_
+
+
+def test_collect_iterator_results_preserves_positions_and_empty_fields():
+    rt = make_dataclass("ResultType", ["value", "unset"])
+    iterator = TypedIterator(rt)
+    for item, result in iterator.iterate([3, 5]):
+        if item == 5:
+            result.value = None
+    assert collect_iterator_results(rt, iterator.raw_results_) == {
+        "value": [iterator.NULL_VALUE, None],
+        "unset": [iterator.NULL_VALUE, iterator.NULL_VALUE],
+    }
+    assert collect_iterator_results(rt, []) == {"value": [], "unset": []}
+
+
+def test_callable_aggregation_on_empty_iteration():
+    rt = make_dataclass("ResultType", ["value"])
+
+    def aggregate(data_type, raw_results):
+        return {**collect_iterator_results(data_type, raw_results), "count": len(raw_results)}
+
+    iterator = TypedIterator(rt, aggregations=aggregate)
+    list(iterator.iterate([]))
+    assert iterator.results_ == rt([])
+    assert iterator.additional_results_ == {"count": 0}
+
+
+def test_callable_aggregation_requires_a_dictionary():
+    rt = make_dataclass("ResultType", ["value"])
+    iterator = TypedIterator(rt, aggregations=lambda data_type, raw_results: [])
+    list(iterator.iterate([]))
+    with pytest.raises(TypeError, match="dictionary"):
+        _ = iterator.results_
+
+
+def test_callable_aggregation_requires_all_declared_fields():
+    rt = make_dataclass("ResultType", ["missing"])
+    iterator = TypedIterator(rt, aggregations=lambda data_type, raw_results: {"extra": 1})
+    list(iterator.iterate([]))
+    with pytest.raises(ValueError, match="missing"):
+        _ = iterator.results_
 
 
 @pytest.mark.parametrize("clone", [False, True], ids=["reuse", "clone"])
 def test_callable_aggregation_runs_on_fresh_results(clone):
     rt = make_dataclass("ResultType", ["value"])
 
-    def aggregate(field_name, raw_results):
-        return sum(row.result for row in TypedIterator.filter_iterator_results(raw_results, field_name))
+    def aggregate(data_type, raw_results):
+        return {"value": sum(row.result.value for row in raw_results), "count": len(raw_results)}
 
     iterator = TypedIterator(rt, aggregations=aggregate)
     for item, result in iterator.iterate([1, 2]):
@@ -100,7 +143,7 @@ def test_callable_aggregation_runs_on_fresh_results(clone):
     next_iterator = iterator.clone() if clone else iterator
     for item, result in next_iterator.iterate([42]):
         result.value = item
-    assert next_iterator.additional_results_ == {}
+    assert next_iterator.additional_results_ == {"count": 1}
     assert next_iterator.results_.value == 42
 
 

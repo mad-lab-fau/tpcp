@@ -121,18 +121,27 @@ iterator.raw_results_
 # While this version of the code required a couple more lines, it is much easier to understand and reason about.
 # It clearly separates the configuration from the actual code and the core pipeline code is much cleaner.
 #
-# Applying one aggregation to every field
-# ---------------------------------------
-# The named aggregation above sums ``result_1`` and leaves the other fields
-# as lists. What if we want to count the values set for *each* field?
-# We can pass one function as ``aggregations``. When we access ``results_``,
-# the iterator calls it once per field with the field name and all raw
-# results. We use ``filter_iterator_results`` to skip entries that still
-# hold ``TypedIterator.NULL_VALUE`` for that field.
+# Aggregating all fields in one call
+# -----------------------------------
+# How often did we set each field? We can answer this for any result
+# dataclass by passing one callable as ``aggregations``. The iterator calls
+# it once with the result dataclass and all raw iteration results.
+#
+# :func:`~tpcp.misc.collect_iterator_results` gives us a dictionary with
+# one list per field, even when the input is empty. Each list preserves
+# iteration order, including ``NULL_VALUE`` for entries we left unset.
+# We skip those entries when counting values.
+from tpcp.misc import collect_iterator_results
 
 
-def count_values(field_name, raw_results):
-    return len(TypedIterator.filter_iterator_results(raw_results, field_name))
+def count_values(data_type, raw_results):
+    values_by_field = collect_iterator_results(data_type, raw_results)
+    counts = {
+        name: sum(value is not TypedIterator.NULL_VALUE for value in values)
+        for name, values in values_by_field.items()
+    }
+    counts["n_iterations"] = len(raw_results)
+    return counts
 
 
 counter = TypedIterator[int, ResultType](ResultType, aggregations=count_values)
@@ -142,9 +151,16 @@ for d, r in counter.iterate(data):
         r.result_2 = r.result_1 * 2
 
 # %%
-# We set ``result_1`` for all five inputs and ``result_2`` for the two even
-# inputs. We never set ``result_3``, so its count is zero.
+# Return a dictionary with a key for every field. The values can have
+# any type. The iterator uses the matching keys to build ``results_``.
+# Here the counts are five for all inputs, two for the even inputs and
+# zero for the field we never set.
 print(counter.results_)
+
+# %%
+# The iterator puts extra keys in ``additional_results_``. Our function
+# added ``n_iterations``, which is not a field of ``ResultType``.
+print(counter.additional_results_)
 
 # %%
 # A real-world example
@@ -324,8 +340,7 @@ custom_iterator.results_.n_samples
 # Additional Aggregators
 # ++++++++++++++++++++++
 # The section iterator records ``n_samples`` for each section. We also want
-# the total across all sections. We use a named aggregation here because
-# a single callable only runs for fields declared in the result dataclass.
+# the total across all sections. This time we use a named aggregation.
 # Since ``sum_n_samples`` is not a field of ``SimpleResultType``, the iterator
 # stores the total in the ``additional_results_`` dictionary.
 aggregations = [
