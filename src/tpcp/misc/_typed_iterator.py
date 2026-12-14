@@ -46,19 +46,15 @@ class BaseTypedIterator(Algorithm, Generic[InputTypeT, DataclassT]):
     data_type
         A dataclass that defines the result type you expect from each iteration.
     aggregations
-        An optional list of aggregations to apply to the results.
-        This has the form ``[(result_name, aggregation_function), ...]``.
-        Each aggregation function gets ``raw_results_`` provided as input and can return an arbitrary object.
-        Note, that the aggregation function needs to handle the case where no result was set for a specific attribute.
-        If a result-name is in the list, the aggregation will be applied to it, when accessing the ``results_``
-        (i.e. ``results_.{result_name}``).
-        If no aggregation is defined for a result, a simple list of all results will be returned.
+        A sequence of ``(result_name, aggregation_function)`` pairs or a single callable.
+        Each named function receives ``raw_results_`` and its return value is stored under the matching name in
+        ``results_``. Fields without a named function collect their values into lists, including ``NULL_VALUE``
+        entries. Names outside the result dataclass are available through ``additional_results_``.
 
-        .. note::
-
-            It is possible to define aggregations with names not present in the result dataclass.
-            This allows to provide multiple aggregations from the same data.
-            The results can still be accessed via the ``additional_results_`` attribute.
+        A single callable receives ``(field_name, raw_results_)`` once per dataclass field when the results are
+        aggregated. Its return value is stored in the corresponding field of ``results_``. The callable receives
+        the full list of raw result tuples, including rows with ``NULL_VALUE`` for the field, and
+        ``additional_results_`` is empty.
     NULL_VALUE
         (Class attribute) The value that is used to initialize the result dataclass and will remain in the results, if
         no result was for a specific attribute in one or more iterations.
@@ -73,8 +69,7 @@ class BaseTypedIterator(Algorithm, Generic[InputTypeT, DataclassT]):
         The actual aggregated results.
         This is an instance of the provided custom result type (``data_type``).
         This makes it easy to access the individual result attributes.
-        Each value will be the result of the aggregation function registered for the specific field.
-        If no aggregation functions exist, simply a list of the result values for this field is provided.
+        Each field holds its aggregated value or a list of values if it has no configured aggregation.
         The results can only be accessed once the iteration is done.
     additional_results_
         A dictionary with additional results that were created by aggregators with names not present in the result
@@ -82,9 +77,9 @@ class BaseTypedIterator(Algorithm, Generic[InputTypeT, DataclassT]):
     raw_results_
         List of all results as ``TypedIteratorResultTuple`` instances.
         This is the input to the aggregation functions.
-        The attribute of the ``result`` dataclass instance will have the value of ``_NOT_SET`` if no result was set.
-        To check for this, you can use ``isinstance(val, BaseTypedIterator.NULL_VALUE)`` or the
-        ``BaseTypedIterator.filter_iterator_results`` method to remove all results with a ``NULL_VALUE``.
+        An unset field on a ``result`` instance has the value ``NULL_VALUE``. Use ``value is self.NULL_VALUE``
+        to check for it or ``filter_iterator_results(raw_results_, field_name)`` to collect the set values
+        for a field with their iteration metadata.
     done_
         A dictionary indicating of a specific iterator is done.
         This usually only has the key ``__main__`` for the main iteration triggered by ``iterate``.
@@ -95,6 +90,12 @@ class BaseTypedIterator(Algorithm, Generic[InputTypeT, DataclassT]):
 
     Notes
     -----
+    The protected ``_get_default_agg`` hook has been removed. Subclasses that overrode it should pass a callable
+    as ``aggregations`` to ``super().__init__``. The callable implements the former per-field default by accepting
+    both the field name and the raw results directly. If the subclass also accepts named overrides or additional
+    aggregations, it can supply a sequence containing those entries and a named function for every field that
+    needs the former default.
+
     Under the hood, the iterator supports having multiple iterations at the same time by providing an ``iteration_name``
     to the ``_iterate`` method.
     This information is stored in the results and can be used to separate the results of different iterations.
@@ -114,7 +115,9 @@ class BaseTypedIterator(Algorithm, Generic[InputTypeT, DataclassT]):
 
     _raw_results: list[IteratorResult]
     data_type: type[DataclassT]
-    aggregations: Sequence[tuple[str, Callable[[list[IteratorResult]], Any]]]
+    aggregations: (
+        Sequence[tuple[str, Callable[[list[IteratorResult]], Any]]] | Callable[[str, list[IteratorResult]], Any]
+    )
 
     _result_fields: set[str]
     # We use this as cache
@@ -128,7 +131,8 @@ class BaseTypedIterator(Algorithm, Generic[InputTypeT, DataclassT]):
     def __init__(
         self,
         data_type: type[DataclassT],
-        aggregations: Sequence[tuple[str, Callable[[list[IteratorResult]], Any]]] = cf([]),
+        aggregations: Sequence[tuple[str, Callable[[list[IteratorResult]], Any]]]
+        | Callable[[str, list[IteratorResult]], Any] = cf([]),
     ) -> None:
         self.data_type = data_type
         self.aggregations = aggregations
@@ -175,7 +179,7 @@ class BaseTypedIterator(Algorithm, Generic[InputTypeT, DataclassT]):
             # Reset all caches
             if hasattr(self, "_results"):
                 del self._results
-            if hasattr(self, "_add"):
+            if hasattr(self, "_additional_results"):
                 del self._additional_results
             self.done_ = {}
             self._raw_results = []
@@ -258,27 +262,22 @@ class BaseTypedIterator(Algorithm, Generic[InputTypeT, DataclassT]):
 
         return self._raw_results
 
-    def _get_default_agg(self, field_name: str) -> Callable[[list[IteratorResult]], Any]:
-        def default_agg(values: list[BaseTypedIterator.IteratorResult]) -> list[Any]:
-            return [getattr(v.result, field_name) for v in values]
-
-        return default_agg
-
     def _agg_result(self, raw_results: list[IteratorResult]) -> tuple[dict[str, Any], dict[str, Any]]:
-        aggregations = dict(self.aggregations)
+        aggregation_spec = self.aggregations
+        result_fields = fields(self.data_type)
+        if callable(aggregation_spec):
+            return {field.name: aggregation_spec(field.name, raw_results) for field in result_fields}, {}
+
+        aggregations = dict(aggregation_spec)
         agg_results = {}
-        for a in fields(self.data_type):
-            # if an aggregator is defined for the specific item, we apply it
-            name = a.name
+        for field in result_fields:
+            name = field.name
             if name in aggregations:
                 values = aggregations.pop(name)(raw_results)
             else:
-                values = self._get_default_agg(name)(raw_results)
+                values = [getattr(row.result, name) for row in raw_results]
             agg_results[name] = values
-        # If there are further aggregations, we apply them as well
-        additional_aggregations = {
-            name: agg(raw_results) for name, agg in aggregations.items() if name not in agg_results
-        }
+        additional_aggregations = {name: agg(raw_results) for name, agg in aggregations.items()}
         return agg_results, additional_aggregations
 
     def _cache_agg(self) -> None:
@@ -323,18 +322,15 @@ class TypedIterator(BaseTypedIterator[InputTypeT, DataclassT], Generic[InputType
     data_type
         A dataclass that defines the result type you expect from each iteration.
     aggregations
-        An optional list of aggregations to apply to the results.
-        This has the form ``[(result_name, aggregation_function), ...]``.
-        Each aggregation function gets ``raw_results_`` provided as input and can return an arbitrary object.
-        If a result-name is in the list, the aggregation will be applied to it, when accessing the ``results_``
-        (i.e. ``results_.{result_name}``).
-        If no aggregation is defined for a result, a simple list of all results will be returned.
+        A sequence of ``(result_name, aggregation_function)`` pairs or a single callable.
+        Each named function receives ``raw_results_`` and its return value is stored under the matching name in
+        ``results_``. Fields without a named function collect their values into lists, including ``NULL_VALUE``
+        entries. Names outside the result dataclass are available through ``additional_results_``.
 
-        .. note::
-
-            It is possible to define aggregations with names not present in the result dataclass.
-            This allows to provide multiple aggregations from the same data.
-            The results can still be accessed via the ``additional_results_`` attribute.
+        A single callable receives ``(field_name, raw_results_)`` once per dataclass field when the results are
+        aggregated. Its return value is stored in the corresponding field of ``results_``. The callable receives
+        the full list of raw result tuples, including rows with ``NULL_VALUE`` for the field, and
+        ``additional_results_`` is empty.
     NULL_VALUE
         (Class attribute) The value that is used to initialize the result dataclass and will remain in the results, if
         no result was for a specific attribute in one or more iterations.
@@ -349,8 +345,7 @@ class TypedIterator(BaseTypedIterator[InputTypeT, DataclassT], Generic[InputType
         The actual aggregated results.
         This is an instance of the provided custom result type (``data_type``).
         This makes it easy to access the individual result attributes.
-        Each value will be the result of the aggregation function registered for the specific field.
-        If no aggregation functions exist, simply a list of the result values for this field is provided.
+        Each field holds its aggregated value or a list of values if it has no configured aggregation.
         The results can only be accessed once the iteration is done.
     additional_results_
         A dictionary with additional results that were created by aggregators with names not present in the result
@@ -358,9 +353,9 @@ class TypedIterator(BaseTypedIterator[InputTypeT, DataclassT], Generic[InputType
     raw_results_
         List of all results as ``TypedIteratorResultTuple`` instances.
         This is the input to the aggregation functions.
-        The attribute of the ``result`` dataclass instance will have the value of ``_NOT_SET`` if no result was set.
-        To check for this, you can use ``isinstance(val, TypedIterator.NULL_VALUE)`` or the
-        ``TypedIterator.filter_iterator_results`` method to remove all results with a ``NULL_VALUE``.
+        An unset field on a ``result`` instance has the value ``NULL_VALUE``. Use ``value is TypedIterator.NULL_VALUE``
+        to check for it or ``filter_iterator_results(raw_results_, field_name)`` to collect the set values
+        for a field with their iteration metadata.
     done_
         A dictionary indicating of a specific iterator is done.
         This usually only has the key ``__main__`` for the main iteration triggered by ``iterate``.
@@ -368,6 +363,33 @@ class TypedIterator(BaseTypedIterator[InputTypeT, DataclassT], Generic[InputType
         The value will be ``True`` if the respective iteration is done, ``False`` if it is currently running and
         missing if it was never started.
         If the main iterator is not done, but you try to access the results, an error will be raised.
+
+    Examples
+    --------
+    Use a single callable to count the values set for each field.
+
+    .. code-block:: python
+
+        from dataclasses import dataclass
+
+        from tpcp.misc import TypedIterator
+
+
+        @dataclass
+        class Result:
+            value: int
+
+
+        def count_values(field_name, raw_results):
+            return len(TypedIterator.filter_iterator_results(raw_results, field_name))
+
+
+        iterator = TypedIterator(Result, aggregations=count_values)
+        for item, result in iterator.iterate([1, 2]):
+            if item == 1:
+                result.value = item
+
+        assert iterator.results_.value == 1
 
     """
 
