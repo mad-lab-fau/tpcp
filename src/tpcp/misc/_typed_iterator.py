@@ -53,8 +53,7 @@ class BaseTypedIterator(Algorithm, Generic[InputTypeT, DataclassT]):
 
         A single callable receives ``(field_name, raw_results_)`` once per dataclass field when the results are
         aggregated. Its return value is stored in the corresponding field of ``results_``. The callable receives
-        the full list of raw result tuples, including rows with ``NULL_VALUE`` for the field, and
-        ``additional_results_`` is empty.
+        the full list of raw result tuples, including rows with ``NULL_VALUE`` for the field.
     NULL_VALUE
         (Class attribute) The value that is used to initialize the result dataclass and will remain in the results, if
         no result was for a specific attribute in one or more iterations.
@@ -329,8 +328,7 @@ class TypedIterator(BaseTypedIterator[InputTypeT, DataclassT], Generic[InputType
 
         A single callable receives ``(field_name, raw_results_)`` once per dataclass field when the results are
         aggregated. Its return value is stored in the corresponding field of ``results_``. The callable receives
-        the full list of raw result tuples, including rows with ``NULL_VALUE`` for the field, and
-        ``additional_results_`` is empty.
+        the full list of raw result tuples, including rows with ``NULL_VALUE`` for the field.
     NULL_VALUE
         (Class attribute) The value that is used to initialize the result dataclass and will remain in the results, if
         no result was for a specific attribute in one or more iterations.
@@ -366,30 +364,7 @@ class TypedIterator(BaseTypedIterator[InputTypeT, DataclassT], Generic[InputType
 
     Examples
     --------
-    Use a single callable to count the values set for each field.
-
-    .. code-block:: python
-
-        from dataclasses import dataclass
-
-        from tpcp.misc import TypedIterator
-
-
-        @dataclass
-        class Result:
-            value: int
-
-
-        def count_values(field_name, raw_results):
-            return len(TypedIterator.filter_iterator_results(raw_results, field_name))
-
-
-        iterator = TypedIterator(Result, aggregations=count_values)
-        for item, result in iterator.iterate([1, 2]):
-            if item == 1:
-                result.value = item
-
-        assert iterator.results_.value == 1
+    See the :ref:`TypedIterator tutorial <typed_iterator>` for examples of named and callable aggregations.
 
     """
 
