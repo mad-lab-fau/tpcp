@@ -179,7 +179,7 @@ def _restore_timing(classes: tuple[type[Algorithm], ...]) -> Iterator[Callable[[
     with ExitStack() as stack:
         for cls in classes:
             if _CLASS_TIMING not in vars(cls):
-                timed_action_methods(cls, restore_in_parallel_process=False)
+                timed_action_methods(cls)
                 stack.callback(remove_action_timing, cls)
         yield lambda: None
 
