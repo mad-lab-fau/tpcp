@@ -11,6 +11,7 @@ Classes
    :template: class_with_private.rst
 
     Algorithm
+    ActionTiming
     Pipeline
     OptimizablePipeline
 
@@ -26,9 +27,7 @@ Functions
 
     make_action_safe
     make_optimize_safe
-    timed_action_method
-    timed_action_methods
-    remove_action_timing
+    time_action_methods
     get_param_names
     get_action_params
     get_results
@@ -40,3 +39,5 @@ The :ref:`action safety example <action_safety>` shows how to check action metho
 
 The :doc:`typing helpers <types>` include type variables for algorithms and pipelines that retain
 the concrete subclass in generic code.
+
+See :ref:`algorithm_performance` for a comparison of two detectors across repeated calls.

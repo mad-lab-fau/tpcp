@@ -15,6 +15,7 @@ Classes
     :template: classes.rst
 
     BaseTypedIterator
+    MeasureTimeResults
     TypedIterator
     WarningErrorContext
     WarningErrorContextRecord
@@ -30,6 +31,7 @@ Functions
     custom_hash
     classproperty
     iter_with_warning_error_context
+    measure_time
     print_with_context
     set_defaults
     warning_error_context

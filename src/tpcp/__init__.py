@@ -24,13 +24,14 @@ from tpcp._parameters import (
     PureParameter,
 )
 from tpcp._pipeline import OptimizablePipeline, Pipeline
-from tpcp._timing import remove_action_timing, timed_action_method, timed_action_methods
+from tpcp._timing import ActionTiming, time_action_methods
 
 __version__ = "3.8.0"
 
 
 __all__ = [
     "NOTHING",
+    "ActionTiming",
     "Algorithm",
     "BaseFactory",
     "BaseTpcpObject",
@@ -59,9 +60,7 @@ __all__ = [
     "is_action_applied",
     "make_action_safe",
     "make_optimize_safe",
-    "remove_action_timing",
     "reset",
     "set_config",
-    "timed_action_method",
-    "timed_action_methods",
+    "time_action_methods",
 ]
