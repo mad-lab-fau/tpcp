@@ -190,9 +190,10 @@ If a parameter is a list or a tuple of other values, we will iterate through the
     Hence, we need to copy it over to the new algorithm instance.
 
 
+.. _runtime_safety_checks:
+
 Runtime Safety Checks and Performance
 -------------------------------------
-.. _runtime_safety_checks:
 
 By default, ``tpcp`` runs with ``runtime_safety_checks=True``.
 This protects you against accidental parameter mutations, missing results, and state leaks during inference by:
