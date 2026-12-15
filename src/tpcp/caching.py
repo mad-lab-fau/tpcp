@@ -18,6 +18,7 @@ from joblib.memory import MemorizedFunc
 
 from tpcp import Algorithm, get_action_methods_names, get_results, make_action_safe
 from tpcp._hash import custom_hash
+from tpcp._hash_wrappers import _mark_hash_transparent
 from tpcp.parallel import _register_tpcp_global_parallel_callback, _remove_tpcp_global_parallel_callback
 
 _ALREADY_WARNED = False
@@ -181,6 +182,34 @@ def _register_global_parallel_callback(func, name):
     _register_tpcp_global_parallel_callback(name, _callback)
 
 
+def _install_cache_wrapper(cls, name, wrapper, original, cache_type, cache_only):
+    inherited = name not in vars(cls)
+    wrapper.__wrapped__ = original
+    wrapper.__cache_type__ = cache_type
+    wrapper.__cache_inherited__ = inherited
+    # Selecting a subset changes which results the caller receives.
+    if cache_only is None:
+        _mark_hash_transparent(wrapper, original, inherited=inherited)
+    else:
+        # A local subclass must own this wrapper even if it inherited the action.
+        wrapper.__qualname__ = f"{cls.__qualname__}.{name}"
+        wrapper.__module__ = cls.__module__
+        wrapper.__cache_only__ = tuple(cache_only)
+    setattr(cls, name, wrapper)
+
+
+def _remove_cache_wrapper(cls, name, cache_type):
+    method = vars(cls).get(name)
+    if getattr(method, "__cache_type__", None) != cache_type:
+        return
+    if method.__cache_inherited__:
+        delattr(cls, name)
+    else:
+        setattr(cls, name, method.__wrapped__)
+    with contextlib.suppress(KeyError):
+        _remove_tpcp_global_parallel_callback(f"global_{cache_type}_cache__{cls.__qualname__}__{name}")
+
+
 def global_disk_cache(  # noqa: C901
     memory: Memory = Memory(None),
     *,
@@ -342,11 +371,9 @@ def global_disk_cache(  # noqa: C901
 
             return self
 
-        # This is used to restore the method and identify, if a method is cached.
-        wrapper.__wrapped__ = action_method_raw
-        wrapper.__cache_type__ = "disk"
-
-        setattr(algorithm_object, to_cache_action_method_name, wrapper)
+        _install_cache_wrapper(
+            algorithm_object, to_cache_action_method_name, wrapper, action_method_raw, "disk", cache_only
+        )
 
     return inner
 
@@ -357,13 +384,7 @@ def remove_disk_cache(algorithm_object: type[Algorithm]):
     .. warning:: This only removes the cache for all future instances! Existing instances will still use the cache
     """
     for action_name in get_action_methods_names(algorithm_object):
-        action_method = getattr(algorithm_object, action_name)
-        if getattr(action_method, "__wrapped__", None) is not None:
-            setattr(algorithm_object, action_name, action_method.__wrapped__)
-            with contextlib.suppress(KeyError):
-                _remove_tpcp_global_parallel_callback(
-                    f"global_disk_cache__{algorithm_object.__qualname__}__{action_name}"
-                )
+        _remove_cache_wrapper(algorithm_object, action_name, "disk")
     return algorithm_object
 
 
@@ -484,11 +505,9 @@ def global_ram_cache(  # noqa: C901
 
             return self
 
-        # This is used to restore the method and identify, if a method is cached.
-        wrapper.__wrapped__ = action_method_raw
-        wrapper.__cache_type__ = "ram"
-
-        setattr(algorithm_object, to_cache_action_method_name, wrapper)
+        _install_cache_wrapper(
+            algorithm_object, to_cache_action_method_name, wrapper, action_method_raw, "ram", cache_only
+        )
         return algorithm_object
 
     return inner
@@ -496,20 +515,10 @@ def global_ram_cache(  # noqa: C901
 
 def remove_ram_cache(algorithm_object: type[Algorithm]):
     """Remove the RAM cache from an algorithm class."""
-    cached_action_methods = getattr(algorithm_object, _class_level_lru_cache_key, {}).keys()
-
-    for action_method_name in cached_action_methods:
-        action_method = getattr(algorithm_object, action_method_name)
-        if getattr(action_method, "__wrapped__", None) is not None:
-            setattr(algorithm_object, action_method_name, action_method.__wrapped__)
-            with contextlib.suppress(KeyError):
-                _remove_tpcp_global_parallel_callback(
-                    f"global_ram_cache__{algorithm_object.__qualname__}__{action_method_name}"
-                )
-
-    if getattr(algorithm_object, _class_level_lru_cache_key, None) is not None:
+    for name in get_action_methods_names(algorithm_object):
+        _remove_cache_wrapper(algorithm_object, name, "ram")
+    if _class_level_lru_cache_key in vars(algorithm_object):
         delattr(algorithm_object, _class_level_lru_cache_key)
-
     return algorithm_object
 
 

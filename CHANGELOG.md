@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The wrapper opts out of `custom_hash` while the original method and algorithm parameters still count.
   (https://github.com/mad-lab-fau/tpcp/pull/180)
 
+### Fixed
+
+- RAM caching on local algorithm classes preserves the original class hash for full results.
+  Selecting specific results with `cache_only` still affects the local class hash.
+  (https://github.com/mad-lab-fau/tpcp/pull/180)
+
 ## [3.8.0] - 2026-12-14
 
 ### Added
