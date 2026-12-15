@@ -26,6 +26,9 @@ Functions
 
     make_action_safe
     make_optimize_safe
+    timed_action_method
+    timed_action_methods
+    remove_action_timing
     get_param_names
     get_action_params
     get_results
