@@ -34,15 +34,6 @@ class _Scope(NamedTuple):
     classes: tuple[type[Algorithm], ...]
     calls: list[ActionTiming]
 
-    def matches(self, instance: Algorithm, name: str, method: Callable) -> bool:
-        # Another scope can instrument a subclass with extra or overridden actions.
-        return any(
-            isinstance(instance, cls)
-            and name in get_action_methods_names(cls)
-            and getattr(getattr(cls, name), "__wrapped__", None) is method
-            for cls in self.classes
-        )
-
 
 _scopes: ContextVar[tuple[_Scope, ...]] = ContextVar("action_timing", default=())
 _lock = RLock()
@@ -60,7 +51,7 @@ _active: dict[type[Algorithm], _Instrumentation] = {}
 
 
 def _invoke(method: Callable, name: str, instance: Algorithm, /, *args, **kwargs):
-    targets = [scope.calls for scope in _scopes.get() if scope.matches(instance, name, method)]
+    targets = [scope.calls for scope in _scopes.get() if isinstance(instance, scope.classes)]
     if not targets:
         return method(instance, *args, **kwargs)
     context = _render_context_stack()
@@ -131,6 +122,20 @@ def _instrument(cls: type[Algorithm]) -> Iterator[None]:
                         setattr(cls, name, original)
 
 
+def _algorithm_classes(roots: tuple[type[Algorithm], ...]) -> Iterator[type[Algorithm]]:
+    pending = list(roots)
+    seen = set()
+    while pending:
+        cls = pending.pop()
+        if cls in seen:
+            continue
+        seen.add(cls)
+        pending.extend(cls.__subclasses__())
+        # Intermediate bases may leave the action declaration to their subclasses.
+        if hasattr(cls, "_action_methods"):
+            yield cls
+
+
 @contextmanager
 def time_action_methods(cls: type[Algorithm], *classes: type[Algorithm]) -> Iterator[list[ActionTiming]]:
     """Collect calls to the declared actions of one or more algorithm classes.
@@ -140,8 +145,9 @@ def time_action_methods(cls: type[Algorithm], *classes: type[Algorithm]) -> Iter
     ``method_name`` and ``success``. Exceptions propagate after recording the call.
     ``context`` captures the rendered :func:`~tpcp.misc.warning_error_context` stack
     at method entry, or an empty string when no context is active.
-    Existing instances, clones and subclasses inheriting a wrapped method are included.
-    Algorithm results are left untouched.
+    All subclasses loaded at context entry are included, even when they override
+    actions or declare additional ones. ``class_name`` identifies the concrete
+    instance class. Existing instances and clones keep their usual results.
 
     Nested calls appear in completion order. For example, ``safe_run`` includes the
     time spent in ``run``. Each enclosing context collects its own matching calls.
@@ -157,7 +163,7 @@ def time_action_methods(cls: type[Algorithm], *classes: type[Algorithm]) -> Iter
     if any(not isinstance(c, type) or not issubclass(c, Algorithm) for c in selected):
         raise TypeError("Pass Algorithm classes to time_action_methods.")
     with ExitStack() as stack:
-        for algorithm in dict.fromkeys(selected):
+        for algorithm in _algorithm_classes(selected):
             stack.enter_context(_instrument(algorithm))
         scope = _Scope(uuid4().hex, selected, [])
         token = _scopes.set((*_scopes.get(), scope))

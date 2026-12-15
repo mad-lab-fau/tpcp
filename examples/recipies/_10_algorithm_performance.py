@@ -55,6 +55,8 @@ print(f"Both detectors together took {warmup['runtime_s'] * 1000:.2f} ms.")
 # each repetition with :func:`~tpcp.misc.warning_error_context` so we can
 # trace a slow call back to its iteration. No warning needs to occur.
 # The same context also covers fresh instances and clones.
+# Passing a base class includes its loaded subclasses. The class_name
+# column identifies the concrete detector that handled each call.
 
 with time_action_methods(LoopDetector, ArrayDetector) as calls:
     for repeat in range(10):
