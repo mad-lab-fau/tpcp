@@ -86,12 +86,13 @@ def _is_timer(method: Callable | None) -> bool:
     return original is not None and original is getattr(method, "__wrapped__", None)
 
 
-def _wrap(method: Callable, name: str) -> Callable:
+def _wrap(method: Callable, name: str, *, inherited: bool) -> Callable:
     @wraps(method)
     def measured(self, *args, **kwargs):
         return _invoke(method, name, self, *args, **kwargs)
 
     setattr(measured, _TIMER, method)
+    setattr(measured, "__tpcp_inherited__", inherited)
     return measured
 
 
@@ -105,7 +106,7 @@ def _instrument(cls: type[Algorithm]) -> Iterator[None]:
                 # Inherited timers and classes serialized by value already have a wrapper.
                 if _is_timer(method):
                     method = method.__wrapped__
-                methods[name] = _wrap(method, name)
+                methods[name] = _wrap(method, name, inherited=name not in vars(cls))
             originals = {name: vars(cls).get(name) for name in methods}
             for name, wrapper in methods.items():
                 setattr(cls, name, wrapper)
