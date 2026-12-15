@@ -33,6 +33,14 @@ class _Scope(NamedTuple):
     id: str
     classes: tuple[type[Algorithm], ...]
     calls: list[ActionTiming]
+    instrumented: tuple[type[Algorithm], ...]
+
+    def matches(self, instance: Algorithm, name: str, method: Callable) -> bool:
+        # A nested scope may also wrap a parent implementation invoked via super().
+        return any(
+            isinstance(instance, cls) and getattr(vars(cls).get(name), "__wrapped__", None) is method
+            for cls in self.instrumented
+        )
 
 
 _scopes: ContextVar[tuple[_Scope, ...]] = ContextVar("action_timing", default=())
@@ -51,7 +59,7 @@ _active: dict[type[Algorithm], _Instrumentation] = {}
 
 
 def _invoke(method: Callable, name: str, instance: Algorithm, /, *args, **kwargs):
-    targets = [scope.calls for scope in _scopes.get() if isinstance(instance, scope.classes)]
+    targets = [scope.calls for scope in _scopes.get() if scope.matches(instance, name, method)]
     if not targets:
         return method(instance, *args, **kwargs)
     context = _render_context_stack()
@@ -150,7 +158,9 @@ def time_action_methods(cls: type[Algorithm], *classes: type[Algorithm]) -> Iter
     instance class. Existing instances and clones keep their usual results.
 
     Nested calls appear in completion order. For example, ``safe_run`` includes the
-    time spent in ``run``. Each enclosing context collects its own matching calls.
+    time spent in ``run``. An override calling a timed parent implementation via
+    ``super()`` produces two calls with the same concrete class name.
+    Each enclosing context collects its own matching calls.
     Apply caching before entering the context and remove it after leaving.
 
     For worker calls use :class:`~tpcp.parallel.Parallel` with :func:`~tpcp.parallel.delayed`
@@ -163,9 +173,10 @@ def time_action_methods(cls: type[Algorithm], *classes: type[Algorithm]) -> Iter
     if any(not isinstance(c, type) or not issubclass(c, Algorithm) for c in selected):
         raise TypeError("Pass Algorithm classes to time_action_methods.")
     with ExitStack() as stack:
-        for algorithm in _algorithm_classes(selected):
+        instrumented = tuple(_algorithm_classes(selected))
+        for algorithm in instrumented:
             stack.enter_context(_instrument(algorithm))
-        scope = _Scope(uuid4().hex, selected, [])
+        scope = _Scope(uuid4().hex, selected, [], instrumented)
         token = _scopes.set((*_scopes.get(), scope))
         try:
             yield scope.calls

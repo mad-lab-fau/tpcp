@@ -210,3 +210,17 @@ def test_base_class_includes_overrides_and_new_actions():
     ]
     assert Specialized.detect is original
     assert "predict" not in vars(Specialized)
+
+
+def test_nested_base_scope_does_not_change_subclass_call_count():
+    class Child(Detector):
+        def detect(self, data):
+            return super().detect(data)
+
+    with time_action_methods(Child) as outer:
+        Child().detect(1)
+        with time_action_methods(Detector) as inner:
+            Child().detect(2)
+        Child().detect(3)
+    assert [r["class_name"] for r in outer] == ["Child"] * 3
+    assert [r["class_name"] for r in inner] == ["Child"] * 2
