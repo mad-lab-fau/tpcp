@@ -248,3 +248,26 @@ def test_timing_inherited_actions_preserves_local_pipeline_hash():
         assert custom_hash(inner) == before
         assert Outer(inner).safe_run(4).value_ == 4
     assert [r["method_name"] for r in calls] == ["run", "safe_run"]
+
+
+def test_timed_local_pipeline_hash_matches_process_worker():
+    from tpcp.misc import custom_hash
+
+    class LocalPipeline(Pipeline):
+        def run(self, datapoint):
+            self.value_ = datapoint
+            return self
+
+    def hash_in_worker(pipeline, qualname):
+        # Cloudpickle drops the local class qualifier on some Python versions,
+        # even without timing. Keep that input to the hash identical.
+        type(pipeline).__qualname__ = qualname
+        return custom_hash(pipeline)
+
+    pipeline = LocalPipeline()
+    with time_action_methods(LocalPipeline):
+        expected = custom_hash(pipeline)
+        (worker_hash,) = Parallel(n_jobs=2, backend="loky")(
+            [delayed(hash_in_worker)(pipeline, LocalPipeline.__qualname__)]
+        )
+    assert worker_hash == expected
