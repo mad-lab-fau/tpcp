@@ -847,3 +847,49 @@ def test_hybrid_eviction_cleanup_runs_outside_bookkeeping_lock(hybrid_cache_clea
         thread.join(timeout=5)
     assert previous() is None
     assert cleanup_progress == [True]
+
+
+def test_ram_cache_preserves_inherited_local_action_hash():
+    from tpcp.caching import remove_ram_cache
+    from tpcp.misc import custom_hash
+
+    class Local(ExampleClass):
+        pass
+
+    obj = Local(1, 2)
+    before = custom_hash(obj)
+    global_ram_cache(restore_in_parallel_process=False)(Local)
+    try:
+        assert custom_hash(obj) == before
+        with pytest.warns(CacheWarning):
+            assert obj.clone().action(3).result_1_ == 6
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", CacheWarning)
+            assert obj.clone().action(3).result_1_ == 6
+        assert custom_hash(obj) == before
+    finally:
+        remove_ram_cache(Local)
+    assert "action" not in vars(Local)
+    assert custom_hash(obj) == before
+
+
+def test_partial_ram_cache_keeps_result_selection_in_local_class_hash():
+    from tpcp.caching import remove_ram_cache
+    from tpcp.misc import custom_hash
+
+    class Local(ExampleClass):
+        pass
+
+    obj = Local(1, 2)
+    hashes = [custom_hash(obj)]
+    for name in ("result_1_", "result_2_"):
+        global_ram_cache(cache_only=[name], restore_in_parallel_process=False)(Local)
+        try:
+            hashes.append(custom_hash(obj))
+            with pytest.warns(CacheWarning):
+                result = obj.clone().action(3)
+            assert getattr(result, name) == (6 if name == "result_1_" else 2)
+            assert custom_hash(obj) == hashes[-1]
+        finally:
+            remove_ram_cache(Local)
+    assert len(set(hashes)) == 3
