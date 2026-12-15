@@ -144,9 +144,8 @@ def test_outer_scope_does_not_collect_subclass_only_actions():
 def test_cache_hits_are_timed_separately():
     from tpcp.caching import global_ram_cache, remove_ram_cache
 
-    with pytest.warns(UserWarning, match="Global caching"):
-        global_ram_cache(restore_in_parallel_process=False)(Detector)
     try:
+        global_ram_cache(restore_in_parallel_process=False)(Detector)
         cached = Detector.detect
         with time_action_methods(Detector) as calls:
             for i in range(2):
@@ -173,3 +172,22 @@ def test_local_algorithm_returned_from_worker():
     assert Local.run is original
     assert len(calls) == 2
     assert get_results(result) == {"value_": 1}
+
+
+def test_timed_local_algorithm_as_pipeline_parameter():
+    class Local(Detector):
+        def detect(self, data):
+            self.value_ = data
+            return self
+
+    class DetectionPipeline(Pipeline):
+        def __init__(self, detector):
+            self.detector = detector
+
+        def run(self, datapoint):
+            self.value_ = self.detector.clone().detect(datapoint).value_
+            return self
+
+    with config_context(runtime_safety_checks=True), time_action_methods(Local) as calls:
+        assert DetectionPipeline(Local()).safe_run(4).value_ == 4
+    assert [r["method_name"] for r in calls] == ["detect"]

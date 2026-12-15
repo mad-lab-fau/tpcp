@@ -81,12 +81,18 @@ def _invoke(method: Callable, name: str, instance: Algorithm, /, *args, **kwargs
                 )
 
 
+def _is_timer(method: Callable | None) -> bool:
+    # functools.wraps copies marker attributes onto unrelated outer decorators.
+    original = getattr(method, _TIMER, None)
+    return original is not None and original is getattr(method, "__wrapped__", None)
+
+
 def _wrap(method: Callable, name: str) -> Callable:
     @wraps(method)
     def measured(self, *args, **kwargs):
         return _invoke(method, name, self, *args, **kwargs)
 
-    setattr(measured, _TIMER, measured)
+    setattr(measured, _TIMER, method)
     return measured
 
 
@@ -98,7 +104,7 @@ def _instrument(cls: type[Algorithm]) -> Iterator[None]:
             for name in get_action_methods_names(cls):
                 method = getattr(cls, name)
                 # Inherited timers and classes serialized by value already have a wrapper.
-                if getattr(method, _TIMER, None) is method:
+                if _is_timer(method):
                     method = method.__wrapped__
                 methods[name] = _wrap(method, name)
             originals = {name: vars(cls).get(name) for name in methods}
@@ -117,7 +123,7 @@ def _instrument(cls: type[Algorithm]) -> Iterator[None]:
                 for name, original in state.originals.items():
                     # Cloudpickle can replace a local class's wrapper with a copy.
                     current = vars(cls).get(name)
-                    if current is None or getattr(current, _TIMER, None) is not current:
+                    if not _is_timer(current):
                         continue
                     if original is None:
                         delattr(cls, name)
