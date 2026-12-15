@@ -26,7 +26,7 @@ from tpcp._parameters import (
 from tpcp._pipeline import OptimizablePipeline, Pipeline
 from tpcp._timing import ActionTiming, time_action_methods
 
-__version__ = "3.8.0"
+__version__ = "3.9.0"
 
 
 __all__ = [
