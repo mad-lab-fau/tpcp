@@ -129,15 +129,15 @@ def test_context_per_iteration():
 
 
 def test_worker_context():
-    with time_action_methods(MultiDetector) as calls, warning_error_context("fold", {"i": 3}):
+    with time_action_methods(Detector) as calls, warning_error_context("fold", {"i": 3}):
         Parallel(n_jobs=2)([delayed(_worker)()])
     assert [r["context"] for r in calls] == ["fold: i=3"] * 2
 
 
-def test_outer_scope_does_not_collect_subclass_only_actions():
+def test_nested_scopes_include_subclass_only_actions():
     with time_action_methods(Detector) as outer, time_action_methods(MultiDetector) as inner:
         MultiDetector().detect(1).predict(2)
-    assert [r["method_name"] for r in outer] == ["detect"]
+    assert [r["method_name"] for r in outer] == ["detect", "predict"]
     assert [r["method_name"] for r in inner] == ["detect", "predict"]
 
 
@@ -191,3 +191,22 @@ def test_timed_local_algorithm_as_pipeline_parameter():
     with config_context(runtime_safety_checks=True), time_action_methods(Local) as calls:
         assert DetectionPipeline(Local()).safe_run(4).value_ == 4
     assert [r["method_name"] for r in calls] == ["detect"]
+
+
+def test_base_class_includes_overrides_and_new_actions():
+    class Specialized(MultiDetector):
+        def detect(self, data):
+            self.value_ = data * 2
+            return self
+
+    original = Specialized.detect
+    with time_action_methods(Detector) as calls:
+        Specialized().detect(1).predict(2)
+        MultiDetector().predict(3)
+    assert [(r["class_name"], r["method_name"]) for r in calls] == [
+        ("Specialized", "detect"),
+        ("Specialized", "predict"),
+        ("MultiDetector", "predict"),
+    ]
+    assert Specialized.detect is original
+    assert "predict" not in vars(Specialized)
