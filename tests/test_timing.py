@@ -139,3 +139,18 @@ def test_explicitly_timed_subclass_retains_timing_when_parent_timing_removed():
         remove_action_timing(MultiDetector)
         remove_action_timing(Detector)
     assert "detect" not in vars(MultiDetector)
+
+
+def _nested_worker():
+    return os.getpid(), Parallel(n_jobs=2, backend="loky")([delayed(_worker)()])[0]
+
+
+def test_nested_process_workers_forward_timing():
+    with Parallel(n_jobs=2, backend="loky") as pool:
+        try:
+            timed_action_methods(MultiDetector)
+            outer, (inner, detect, predict) = pool([delayed(_nested_worker)()])[0]
+            assert outer != inner and detect and predict
+        finally:
+            remove_action_timing(MultiDetector)
+        assert all(not a and not b for _, a, b in pool(delayed(_worker)() for _ in range(4)))
