@@ -29,6 +29,7 @@ Functions
 
     collect_iterator_results
     custom_hash
+    hash_transparent_wraps
     classproperty
     iter_with_warning_error_context
     measure_time

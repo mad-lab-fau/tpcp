@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Measure code blocks with `tpcp.misc.measure_time()` or collect individual calls across algorithm classes
   with `tpcp.time_action_methods(...)`. Each call includes its warning and error context, leaving algorithm
   results unchanged. (https://github.com/mad-lab-fau/tpcp/pull/180)
+- Use `tpcp.misc.hash_transparent_wraps` for instrumentation that preserves method behavior.
+  The wrapper opts out of `custom_hash` while the original method and algorithm parameters still count.
+  (https://github.com/mad-lab-fau/tpcp/pull/180)
 
 ## [3.8.0] - 2026-12-14
 

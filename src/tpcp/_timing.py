@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from tpcp._algorithm import Algorithm
 from tpcp._algorithm_utils import get_action_methods_names
+from tpcp._hash_wrappers import _hash_target, _mark_hash_transparent
 from tpcp.misc import MeasureTimeResults, measure_time
 from tpcp.misc._warning_error_context import _render_context_stack
 from tpcp.parallel import _register_tpcp_parallel_side_channel
@@ -92,7 +93,7 @@ def _wrap(method: Callable, name: str, *, inherited: bool) -> Callable:
         return _invoke(method, name, self, *args, **kwargs)
 
     setattr(measured, _TIMER, method)
-    setattr(measured, "__tpcp_inherited__", inherited)
+    _mark_hash_transparent(measured, method, inherited=inherited)
     return measured
 
 
@@ -106,7 +107,7 @@ def _instrument(cls: type[Algorithm]) -> Iterator[None]:
                 inherited = name not in vars(cls)
                 if _is_timer(method):
                     # Cloudpickle copies temporary wrappers into the worker's class dictionary.
-                    inherited = inherited or vars(method)["__tpcp_inherited__"]
+                    inherited = inherited or _hash_target(method)[1]
                     method = method.__wrapped__
                 methods[name] = _wrap(method, name, inherited=inherited)
             originals = {name: vars(cls).get(name) for name in methods}

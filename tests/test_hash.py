@@ -451,3 +451,55 @@ def test_fast_hash_pandas_freq_flags_and_partial_attrs():
     p1.config = 1
     p2.config = 2
     assert custom_hash(p1) != custom_hash(p2)
+
+
+@pytest.mark.parametrize("hash_name", [None, "md5", "sha1"])
+def test_explicit_hash_transparency(hash_name):
+    from tpcp.misc import hash_transparent_wraps
+
+    def observe(method):
+        @hash_transparent_wraps(method)
+        def wrapper(*args, **kwargs):
+            return method(*args, **kwargs)
+
+        return wrapper
+
+    class Local(BaseTpcpObject):
+        def calculate(self, x):
+            return x + 1
+
+    instance = Local()
+    original = Local.calculate
+    before = custom_hash(instance, hash_name)
+    Local.calculate = observe(observe(original))
+    assert custom_hash(instance, hash_name) == before
+    assert custom_hash(Local.calculate, hash_name) == custom_hash(original, hash_name)
+    assert instance.calculate(2) == 3
+
+    @functools.wraps(Local.calculate)
+    def change_result(self, x):
+        return original(self, x) * 2
+
+    Local.calculate = change_result
+    assert custom_hash(instance, hash_name) != before
+    assert instance.calculate(2) == 6
+
+
+@pytest.mark.parametrize("hash_name", [None, "md5", "sha1"])
+def test_class_decorator_preserves_inherited_method_hash(hash_name):
+    from tpcp.misc import hash_transparent_wraps
+
+    class Local(BaseTpcpObject):
+        pass
+
+    before = custom_hash(Local(), hash_name)
+    original = Local.get_params
+
+    @hash_transparent_wraps(Local, "get_params")
+    def observed(self, *args, **kwargs):
+        return original(self, *args, **kwargs)
+
+    Local.get_params = observed
+    assert custom_hash(Local(), hash_name) == before
+    Local.scale = 2
+    assert custom_hash(Local(), hash_name) != before
