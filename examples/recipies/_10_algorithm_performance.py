@@ -12,7 +12,6 @@ their action methods or adding timing data to their results.
 
 import numpy as np
 import pandas as pd
-
 from tpcp import Algorithm, time_action_methods
 from tpcp.misc import measure_time, warning_error_context
 
@@ -21,7 +20,9 @@ class LoopDetector(Algorithm):
     _action_methods = "detect"
 
     def detect(self, data):
-        self.positions_ = np.array([i for i, value in enumerate(data) if value > 1])
+        self.positions_ = np.array(
+            [i for i, value in enumerate(data) if value > 1]
+        )
         return self
 
 
@@ -72,7 +73,9 @@ results[["context", "class_name", "method_name", "runtime_ms"]].head()
 # timings depend on the machine and input size. For very short actions,
 # time a batch with ``measure_time()`` to reduce measurement overhead.
 
-results.groupby(["class_name", "method_name"])["runtime_ms"].agg(["count", "median"])
+results.groupby(["class_name", "method_name"])["runtime_ms"].agg(
+    ["count", "median"]
+)
 
 # %%
 # Find the slowest call for each detector. The context column identifies
