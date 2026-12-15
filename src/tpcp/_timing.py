@@ -103,10 +103,12 @@ def _instrument(cls: type[Algorithm]) -> Iterator[None]:
             methods = {}
             for name in get_action_methods_names(cls):
                 method = getattr(cls, name)
-                # Inherited timers and classes serialized by value already have a wrapper.
+                inherited = name not in vars(cls)
                 if _is_timer(method):
+                    # Cloudpickle copies temporary wrappers into the worker's class dictionary.
+                    inherited = inherited or vars(method)["__tpcp_inherited__"]
                     method = method.__wrapped__
-                methods[name] = _wrap(method, name, inherited=name not in vars(cls))
+                methods[name] = _wrap(method, name, inherited=inherited)
             originals = {name: vars(cls).get(name) for name in methods}
             for name, wrapper in methods.items():
                 setattr(cls, name, wrapper)
