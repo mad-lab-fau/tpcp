@@ -15,6 +15,7 @@ import xxhash
 from joblib.func_inspect import get_func_code
 from joblib.hashing import Hasher, NumpyHasher
 
+from tpcp._hash_wrappers import _hash_target
 from tpcp._utils._general import _DEVNULL
 
 if TYPE_CHECKING:
@@ -34,6 +35,7 @@ _EXCLUDED_CLASS_HASH_ATTRS = frozenset(
         "__slotnames__",
         "__tpcp_group_label_type_cache__",
         "__tpcp_init_meta_cache__",
+        "__tpcp_lru_cached_action_method",
         "__tpcp_validated_hidden__",
     }
 )
@@ -209,6 +211,11 @@ class NoMemoizeHasher(Hasher):
         try:
             super().save(obj)
         except pickle.PicklingError:
+            if isinstance(obj, types.FunctionType):
+                original, _ = _hash_target(obj)
+                if original is not obj:
+                    self.save(original)
+                    return
             if not ("<locals>" in obj.__qualname__ or "__main__" in obj.__module__):
                 raise
             if isinstance(obj, types.FunctionType):
@@ -304,20 +311,17 @@ def _pickle_fallback(val: Any, hasher: Any, coerce_mmap: bool, lib: _LibTypes) -
 
 
 def _class_hash_state(cls: type) -> dict[str, Any]:
-    # Timing is temporary. Hash the original class dictionary, including only
-    # actions defined on this class, so inherited wrappers do not affect its hash.
-    from tpcp._timing import _is_timer
-
+    """Reconstruct the local class dictionary before transparent instrumentation."""
     state = {}
     for name, value in vars(cls).items():
         if name in _EXCLUDED_CLASS_HASH_ATTRS:
             continue
-        if isinstance(value, types.FunctionType) and _is_timer(value):
-            if vars(value)["__tpcp_inherited__"]:
-                continue
-            state[name] = vars(value)["__wrapped__"]
-            continue
-        state[name] = value
+        if isinstance(value, types.FunctionType):
+            original, inherited = _hash_target(value)
+            if not inherited:
+                state[name] = original
+        else:
+            state[name] = value
     return state
 
 
@@ -729,6 +733,10 @@ def _hash_obj(  # noqa: C901, PLR0911, PLR0912, PLR0915
             update(b"FN")
             _hash_str(mod_name, update)
             _hash_str(qualname, update)
+            return
+        original, _ = _hash_target(val)
+        if original is not val:
+            _hash_obj(original, hasher, update, active, coerce_mmap, lib)
             return
         if not ("<locals>" in qualname or "__main__" in mod_name):
             raise pickle.PicklingError(f"Can't pickle {val!r}: it's not found as {mod_name}.{qualname}")

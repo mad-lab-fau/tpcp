@@ -374,3 +374,19 @@ def test_algorithm_runtime():
         ("ArrayDetector", "detect"),
         ("WhereDetector", "detect"),
     ]
+
+
+def test_hash_transparent_decorators():
+    from examples.recipies._11_hash_transparent_decorators import (
+        Detector,
+        SpecializedDetector,
+        before,
+        before_subclass,
+        calls,
+    )
+    from tpcp.misc import custom_hash
+
+    assert calls == {"Detector": 1, "SpecializedDetector": 1}
+    assert custom_hash(Detector()) == before
+    assert custom_hash(Detector(2)) != before
+    assert custom_hash(SpecializedDetector()) == before_subclass
