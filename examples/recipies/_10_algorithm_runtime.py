@@ -1,9 +1,9 @@
 # ruff: noqa: D400
 r"""
-.. _algorithm_performance:
+.. _algorithm_runtime:
 
-Measuring algorithm performance
-===============================
+Measuring algorithm runtime
+===========================
 
 We want to replace a Python loop with a NumPy operation. Both detectors
 should return the positions of every sample greater than one. We'll check

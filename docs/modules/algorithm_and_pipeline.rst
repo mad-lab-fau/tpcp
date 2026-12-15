@@ -40,4 +40,4 @@ The :ref:`action safety example <action_safety>` shows how to check action metho
 The :doc:`typing helpers <types>` include type variables for algorithms and pipelines that retain
 the concrete subclass in generic code.
 
-See :ref:`algorithm_performance` for a comparison of two detectors across repeated calls.
+See :ref:`algorithm_runtime` for a comparison of two detectors across repeated calls.

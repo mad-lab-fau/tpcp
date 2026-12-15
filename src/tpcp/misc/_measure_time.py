@@ -22,7 +22,7 @@ def measure_time() -> Iterator[MeasureTimeResults]:
     """Measure a block with a monotonic clock.
 
     Read the dictionary after leaving the block, including when an exception
-    propagates. See the :ref:`performance example <algorithm_performance>`.
+    propagates. See the :ref:`algorithm runtime example <algorithm_runtime>`.
     """
     start = datetime.now().astimezone()
     timing: MeasureTimeResults = {

@@ -167,7 +167,7 @@ def time_action_methods(cls: type[Algorithm], *classes: type[Algorithm]) -> Iter
     and consume results inside the context. Records from successful tasks are merged
     in result order. Plain joblib does not return worker records.
 
-    See the :ref:`performance example <algorithm_performance>`.
+    See the :ref:`algorithm runtime example <algorithm_runtime>`.
     """
     selected = (cls, *classes)
     if any(not isinstance(c, type) or not issubclass(c, Algorithm) for c in selected):
