@@ -199,10 +199,10 @@ def _install_cache_wrapper(cls, name, wrapper, original, cache_type, cache_only)
 
 
 def _remove_cache_wrapper(cls, name, cache_type):
-    method = vars(cls).get(name)
+    method = getattr(cls, name)
     if getattr(method, "__cache_type__", None) != cache_type:
         return
-    if method.__cache_inherited__:
+    if name in vars(cls) and method.__cache_inherited__:
         delattr(cls, name)
     else:
         setattr(cls, name, method.__wrapped__)

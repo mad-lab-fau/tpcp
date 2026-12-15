@@ -893,3 +893,20 @@ def test_partial_ram_cache_keeps_result_selection_in_local_class_hash():
         finally:
             remove_ram_cache(Local)
     assert len(set(hashes)) == 3
+
+
+def test_remove_inherited_disk_cache_only_for_subclass(joblib_cache):
+    from tpcp.caching import remove_disk_cache
+
+    class Child(ExampleClass):
+        pass
+
+    global_disk_cache(joblib_cache, cache_only=["result_1_"], restore_in_parallel_process=False)(ExampleClass)
+    try:
+        remove_disk_cache(Child)
+        with pytest.warns(CacheWarning):
+            assert Child(1, 2).action(3).result_2_ == 2
+        with pytest.warns(CacheWarning):
+            assert not hasattr(ExampleClass(1, 2).action(3), "result_2_")
+    finally:
+        remove_disk_cache(ExampleClass)
