@@ -82,7 +82,7 @@ print("Different threshold, same hash:", custom_hash(Detector(2)) == before)
 
 # %%
 # Wrap an inherited method in a class decorator
-# --------------------------------------------
+# ---------------------------------------------
 # Suppose we want to count calls only on one subclass. Its original
 # class dictionary has no ``detect`` entry. We pass the class and method
 # name before replacing the method so tpcp can preserve that absence
