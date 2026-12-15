@@ -363,3 +363,10 @@ def test_complex_clinical_detector_interface():
         BaseEventDetector().detect(dataset[0].data)
     with pytest.raises(NotImplementedError, match="does not support fitting"):
         EventPipeline(PeakDetector()).self_optimize(dataset[:1])
+
+
+def test_algorithm_performance():
+    from examples.recipies._10_algorithm_performance import results
+
+    assert results.groupby("class_name").size().to_dict() == {"ArrayDetector": 10, "LoopDetector": 10}
+    assert results["context"].tolist() == [f"trial: repeat={i}" for i in range(10) for _ in range(2)]

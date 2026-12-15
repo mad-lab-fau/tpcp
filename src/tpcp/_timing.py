@@ -1,191 +1,186 @@
-"""Opt-in timing of algorithm actions."""
+"""Block and action timing."""
 
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
-from datetime import datetime
+from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import wraps
-from time import perf_counter
-from typing import TYPE_CHECKING, ParamSpec, TypeVar, overload
-from weakref import WeakSet
+from threading import RLock
+from typing import TYPE_CHECKING, NamedTuple
+from uuid import uuid4
 
-from tpcp._algorithm import Algorithm, AlgorithmT
+from tpcp._algorithm import Algorithm
 from tpcp._algorithm_utils import get_action_methods_names
+from tpcp.misc import MeasureTimeResults, measure_time
+from tpcp.misc._warning_error_context import _render_context_stack
 from tpcp.parallel import _register_tpcp_parallel_side_channel
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-P = ParamSpec("P")
-T = TypeVar("T")
-_TIMED_METHOD = "__tpcp_timed__"
-_CLASS_TIMING = "__tpcp_action_timing__"
-_PROPAGATED_CLASSES: WeakSet[type[Algorithm]] = WeakSet()
+
+class ActionTiming(MeasureTimeResults):
+    """One action invocation, including whether the method returned normally."""
+
+    class_name: str
+    method_name: str
+    success: bool
+    context: str
 
 
-def timed_action_method(method: Callable[P, T]) -> Callable[P, T]:
-    """Record the duration of a successful action on the algorithm instance.
+class _Scope(NamedTuple):
+    id: str
+    classes: tuple[type[Algorithm], ...]
+    calls: list[ActionTiming]
 
-    Apply this decorator to an instance method in the class definition. Each successful
-    call replaces ``self.perf_`` with a dictionary. Use ``perf_["runtime_s"]`` for the
-    elapsed time in seconds measured with a monotonic clock. The dictionary also
-    contains ``start_datetime`` and ``end_datetime`` as local ISO 8601 strings and
-    ``start_datetime_utc_timestamp`` and ``end_datetime_utc_timestamp`` as Unix timestamps.
+    def matches(self, instance: Algorithm, name: str, method: Callable) -> bool:
+        # Another scope can instrument a subclass with extra or overridden actions.
+        return any(
+            isinstance(instance, cls)
+            and name in get_action_methods_names(cls)
+            and getattr(getattr(cls, name), "__wrapped__", None) is method
+            for cls in self.classes
+        )
 
-    The return value and exceptions pass through unchanged. To time an existing
-    algorithm class, see :func:`~tpcp.timed_action_methods`.
 
-    Examples
-    --------
-    >>> from tpcp import Algorithm, timed_action_method
-    >>> class Detector(Algorithm):
-    ...     _action_methods = "detect"
-    ...
-    ...     @timed_action_method
-    ...     def detect(self, data):
-    ...         self.peak_ = max(data)
-    ...         return self
-    >>> detector = Detector().detect([2, 1, 3])
-    >>> detector.perf_["runtime_s"] >= 0
-    True
-    """
-    if getattr(method, _TIMED_METHOD, False):
-        return method
+_scopes: ContextVar[tuple[_Scope, ...]] = ContextVar("action_timing", default=())
+_lock = RLock()
+_TIMER = "__tpcp_timer__"
 
+
+# Class attributes are shared by overlapping contexts, even across threads.
+@dataclass
+class _Instrumentation:
+    originals: dict[str, Callable | None]
+    users: int = 0
+
+
+_active: dict[type[Algorithm], _Instrumentation] = {}
+
+
+def _invoke(method: Callable, name: str, instance: Algorithm, /, *args, **kwargs):
+    targets = [scope.calls for scope in _scopes.get() if scope.matches(instance, name, method)]
+    if not targets:
+        return method(instance, *args, **kwargs)
+    context = _render_context_stack()
+    success = False
+    timing: MeasureTimeResults | None = None
+    try:
+        with measure_time() as timing:
+            result = method(instance, *args, **kwargs)
+            success = True
+            return result
+    finally:
+        if timing is not None:
+            for calls in targets:
+                calls.append(
+                    ActionTiming(
+                        **timing, class_name=type(instance).__name__, method_name=name, success=success, context=context
+                    )
+                )
+
+
+def _wrap(method: Callable, name: str) -> Callable:
     @wraps(method)
-    def timed(*args: P.args, **kwargs: P.kwargs) -> T:
-        start = datetime.now().astimezone()
-        before = perf_counter()
-        result = method(*args, **kwargs)
-        elapsed = perf_counter() - before
-        end = datetime.now().astimezone()
-        perf = {
-            "runtime_s": elapsed,
-            "start_datetime": start.isoformat(),
-            "start_datetime_utc_timestamp": start.timestamp(),
-            "end_datetime": end.isoformat(),
-            "end_datetime_utc_timestamp": end.timestamp(),
-        }
-        setattr(args[0], "perf_", perf)
-        return result
+    def measured(self, *args, **kwargs):
+        return _invoke(method, name, self, *args, **kwargs)
 
-    setattr(timed, _TIMED_METHOD, True)
-    return timed
-
-
-@overload
-def timed_action_methods(cls: type[AlgorithmT], *, restore_in_parallel_process: bool = True) -> type[AlgorithmT]: ...
-
-
-@overload
-def timed_action_methods(
-    cls: None = None, *, restore_in_parallel_process: bool = True
-) -> Callable[[type[AlgorithmT]], type[AlgorithmT]]: ...
-
-
-def timed_action_methods(
-    cls: type[AlgorithmT] | None = None, *, restore_in_parallel_process: bool = True
-) -> type[AlgorithmT] | Callable[[type[AlgorithmT]], type[AlgorithmT]]:
-    """Time every action declared by an algorithm class.
-
-    Use as a class decorator or call it on an existing class. This modifies the class
-    in place, affecting existing and future instances, including clones. Each action
-    updates the same ``perf_`` result described by :func:`~tpcp.timed_action_method`.
-    For nested calls such as ``safe_run`` calling ``run``, the outer action finishes last.
-
-    Parameters
-    ----------
-    cls
-        Algorithm class whose actions to time. Use :func:`~tpcp.remove_action_timing`
-        to undo the class-level decoration.
-    restore_in_parallel_process
-        When True, :func:`~tpcp.parallel.delayed` also applies runtime decoration of
-        importable classes inside each joblib worker task. Use it with either
-        :class:`~tpcp.parallel.Parallel` or ``joblib.Parallel``. Plain ``joblib.delayed``
-        does not propagate runtime changes. A decorator in the class definition
-        still runs when the worker imports that module, regardless of this setting.
-
-    Returns
-    -------
-    type or callable
-        The decorated class, or a class decorator when called without a class.
-
-    Examples
-    --------
-    >>> from tpcp import Algorithm, timed_action_methods, remove_action_timing
-    >>> class Detector(Algorithm):
-    ...     _action_methods = "detect"
-    ...
-    ...     def detect(self, data):
-    ...         self.peak_ = max(data)
-    ...         return self
-    >>> timed_action_methods(Detector) is Detector
-    True
-    >>> Detector().detect([1, 3]).perf_["runtime_s"] >= 0
-    True
-    >>> remove_action_timing(Detector)
-    """
-
-    def decorate(algorithm: type[AlgorithmT]) -> type[AlgorithmT]:
-        if not isinstance(algorithm, type) or not issubclass(algorithm, Algorithm):
-            raise TypeError("Pass an Algorithm class to timed_action_methods.")
-        if _CLASS_TIMING in vars(algorithm):
-            return algorithm
-        methods = {name: getattr(algorithm, name) for name in get_action_methods_names(algorithm)}
-        installed = {}
-        for name, method in methods.items():
-            wrapper = timed_action_method(method)
-            # Bind inherited wrappers locally so removing timing on a base leaves this class timed.
-            if wrapper is not method or name not in vars(algorithm):
-                installed[name] = (wrapper, vars(algorithm).get(name))
-                setattr(algorithm, name, wrapper)
-        setattr(algorithm, _CLASS_TIMING, installed)
-        # Cloudpickle transfers local and script-defined classes by value with their wrappers.
-        # Avoid serializing them into unrelated tasks.
-        if (
-            restore_in_parallel_process
-            and "<locals>" not in algorithm.__qualname__
-            and algorithm.__module__ != "__main__"
-        ):
-            _PROPAGATED_CLASSES.add(algorithm)
-        return algorithm
-
-    return decorate if cls is None else decorate(cls)
-
-
-def remove_action_timing(cls: type[Algorithm]) -> None:
-    """Undo :func:`~tpcp.timed_action_methods` on a class, keeping explicitly timed methods and existing results."""
-    _PROPAGATED_CLASSES.discard(cls)
-    installed = vars(cls).get(_CLASS_TIMING)
-    if installed is None:
-        return
-    for name, (wrapper, original) in installed.items():
-        if vars(cls).get(name) is not wrapper:
-            continue
-        if original is None:
-            delattr(cls, name)
-        else:
-            setattr(cls, name, original)
-    delattr(cls, _CLASS_TIMING)
-
-
-def _capture_timing() -> tuple[type[Algorithm], ...] | None:
-    return tuple(_PROPAGATED_CLASSES) or None
+    setattr(measured, _TIMER, measured)
+    return measured
 
 
 @contextmanager
-def _restore_timing(classes: tuple[type[Algorithm], ...]) -> Iterator[Callable[[], None]]:
-    # A worker can process a later task from a caller that never enabled timing.
+def _instrument(cls: type[Algorithm]) -> Iterator[None]:
+    with _lock:
+        if cls not in _active:
+            methods = {}
+            for name in get_action_methods_names(cls):
+                method = getattr(cls, name)
+                # Inherited timers and classes serialized by value already have a wrapper.
+                if getattr(method, _TIMER, None) is method:
+                    method = method.__wrapped__
+                methods[name] = _wrap(method, name)
+            originals = {name: vars(cls).get(name) for name in methods}
+            for name, wrapper in methods.items():
+                setattr(cls, name, wrapper)
+            _active[cls] = _Instrumentation(originals)
+        state = _active[cls]
+        state.users += 1
+    try:
+        yield
+    finally:
+        with _lock:
+            state.users -= 1
+            if not state.users:
+                del _active[cls]
+                for name, original in state.originals.items():
+                    # Cloudpickle can replace a local class's wrapper with a copy.
+                    current = vars(cls).get(name)
+                    if current is None or getattr(current, _TIMER, None) is not current:
+                        continue
+                    if original is None:
+                        delattr(cls, name)
+                    else:
+                        setattr(cls, name, original)
+
+
+@contextmanager
+def time_action_methods(cls: type[Algorithm], *classes: type[Algorithm]) -> Iterator[list[ActionTiming]]:
+    """Collect calls to the declared actions of one or more algorithm classes.
+
+    Pass classes as positional arguments. The context yields a list of dictionaries
+    with the fields of :class:`~tpcp.misc.MeasureTimeResults` plus ``class_name``,
+    ``method_name`` and ``success``. Exceptions propagate after recording the call.
+    ``context`` captures the rendered :func:`~tpcp.misc.warning_error_context` stack
+    at method entry, or an empty string when no context is active.
+    Existing instances, clones and subclasses inheriting a wrapped method are included.
+    Algorithm results are left untouched.
+
+    Nested calls appear in completion order. For example, ``safe_run`` includes the
+    time spent in ``run``. Each enclosing context collects its own matching calls.
+    Apply caching before entering the context and remove it after leaving.
+
+    For worker calls use :class:`~tpcp.parallel.Parallel` with :func:`~tpcp.parallel.delayed`
+    and consume results inside the context. Records from successful tasks are merged
+    in result order. Plain joblib does not return worker records.
+
+    See the :ref:`performance example <algorithm_performance>`.
+    """
+    selected = (cls, *classes)
+    if any(not isinstance(c, type) or not issubclass(c, Algorithm) for c in selected):
+        raise TypeError("Pass Algorithm classes to time_action_methods.")
     with ExitStack() as stack:
-        for cls in classes:
-            if _CLASS_TIMING not in vars(cls):
-                timed_action_methods(cls)
-                stack.callback(remove_action_timing, cls)
-        yield lambda: None
+        for algorithm in dict.fromkeys(selected):
+            stack.enter_context(_instrument(algorithm))
+        scope = _Scope(uuid4().hex, selected, [])
+        token = _scopes.set((*_scopes.get(), scope))
+        try:
+            yield scope.calls
+        finally:
+            _scopes.reset(token)
 
 
-def _discard_worker_timing(_data: None) -> None:
-    """Keep timings on the returned algorithm."""
+_Captured = tuple[tuple[str, tuple[type[Algorithm], ...]], ...]
+_Records = dict[str, list[ActionTiming]]
 
 
-_register_tpcp_parallel_side_channel("action_timing", _capture_timing, _restore_timing, _discard_worker_timing)
+def _capture_timing() -> _Captured | None:
+    return tuple((scope.id, scope.classes) for scope in _scopes.get()) or None
+
+
+@contextmanager
+def _restore_timing(captured: _Captured) -> Iterator[Callable[[], _Records]]:
+    with ExitStack() as stack:
+        # Even sequential jobs can run inside the submitting context.
+        stack.callback(_scopes.reset, _scopes.set(()))
+        records = {key: stack.enter_context(time_action_methods(classes[0], *classes[1:])) for key, classes in captured}
+        yield lambda: records
+
+
+def _merge_timing(records: _Records) -> None:
+    for scope in _scopes.get():
+        scope.calls.extend(records.get(scope.id, ()))
+
+
+_register_tpcp_parallel_side_channel("action_timing", _capture_timing, _restore_timing, _merge_timing)

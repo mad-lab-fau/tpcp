@@ -1,10 +1,10 @@
 import os
 from inspect import signature
 
-import joblib
 import pytest
 
-from tpcp import Algorithm, Pipeline, make_action_safe, remove_action_timing, timed_action_method, timed_action_methods
+from tpcp import Algorithm, Pipeline, config_context, get_results, make_action_safe, time_action_methods
+from tpcp.misc import measure_time, warning_error_context
 from tpcp.parallel import Parallel, delayed
 
 
@@ -26,119 +26,86 @@ class MultiDetector(Detector):
         return self
 
 
-def test_method_timing():
-    class TimedDetector(Detector):
-        detect = timed_action_method(Detector.detect)
+def test_measure_time():
+    from datetime import datetime
 
-    detector = TimedDetector()
-    assert detector.detect(4, offset=2) is detector
-    assert detector.value_ == 6
-    assert signature(TimedDetector.detect) == signature(Detector.detect)
-    assert TimedDetector.detect.__doc__ == Detector.detect.__doc__
-    assert detector.perf_["runtime_s"] >= 0
-    assert detector.perf_["end_datetime_utc_timestamp"] >= detector.perf_["start_datetime_utc_timestamp"]
-    assert timed_action_method(TimedDetector.detect) is TimedDetector.detect
-    assert not hasattr(Detector().detect(1), "perf_")
+    with pytest.raises(RuntimeError, match="failed"), measure_time() as timing:
+        raise RuntimeError("failed")
+    assert timing["runtime_s"] >= 0
+    for key in ("start_datetime", "end_datetime"):
+        assert datetime.fromisoformat(timing[key]).timestamp() == timing[key + "_utc_timestamp"]
 
 
-def test_failed_action_propagates_error_and_preserves_last_success():
-    class Failing(Algorithm):
-        _action_methods = "run"
-
-        @timed_action_method
-        def run(self, fail):
-            if fail:
-                raise RuntimeError("failed")
-            return self
-
-    obj = Failing().run(False)
-    previous = obj.perf_
-    with pytest.raises(RuntimeError, match="failed"):
-        obj.run(True)
-    assert obj.perf_ is previous
-
-
-def test_time_all_actions():
-    @timed_action_methods
-    class Timed(MultiDetector):
-        pass
-
-    obj = Timed().detect(1)
-    first = obj.perf_
-    assert obj.predict(2) is obj
-    assert obj.perf_ is not first
-    for new in (obj.reset(), obj.clone()):
-        assert not hasattr(new, "perf_")
-        assert new.detect(3).perf_["runtime_s"] >= 0
-    assert not hasattr(MultiDetector().detect(1), "perf_")
-
-
-def test_class_timing_is_reversible_and_idempotent():
-    original = MultiDetector.predict
-    try:
-        assert timed_action_methods(MultiDetector) is MultiDetector
-        wrapped = MultiDetector.predict
-        timed_action_methods(MultiDetector)
-        assert MultiDetector.predict is wrapped
-        assert MultiDetector().detect(1).perf_["runtime_s"] >= 0
-    finally:
-        remove_action_timing(MultiDetector)
+def test_collect_calls():
+    original = Detector.detect
+    obj = MultiDetector()
+    with time_action_methods(Detector, MultiDetector) as calls:
+        assert signature(Detector.detect) == signature(original)
+        assert Detector.detect.__doc__ == original.__doc__
+        assert obj.detect(1, offset=2) is obj
+        assert get_results(obj) == {"value_": 3}
+        obj.clone().predict(2)
+        Detector().detect(3)
+        obj.reset().detect(4)
+    assert [(r["class_name"], r["method_name"]) for r in calls] == [
+        ("MultiDetector", "detect"),
+        ("MultiDetector", "predict"),
+        ("Detector", "detect"),
+        ("MultiDetector", "detect"),
+    ]
+    assert all(r["runtime_s"] >= 0 and r["success"] for r in calls)
+    assert Detector.detect is original
     assert "detect" not in vars(MultiDetector)
-    assert MultiDetector.predict is original
-    assert not hasattr(MultiDetector().detect(1), "perf_")
 
 
-def test_class_timing_keeps_explicit_method_timing():
-    @timed_action_methods
-    class Mixed(MultiDetector):
-        predict = timed_action_method(MultiDetector.predict)
+def test_nested_contexts():
+    with time_action_methods(MultiDetector) as outer:
+        MultiDetector().detect(1)
+        with time_action_methods(Detector, MultiDetector) as inner:
+            MultiDetector().detect(2)
+            Detector().detect(3)
+        MultiDetector().predict(4)
+    assert [r["method_name"] for r in outer] == ["detect", "detect", "predict"]
+    assert [r["class_name"] for r in inner] == ["MultiDetector", "Detector"]
 
-    remove_action_timing(Mixed)
-    assert Mixed().predict(1).perf_["runtime_s"] >= 0
-    assert not hasattr(Mixed().detect(1), "perf_")
 
-
-def test_pipeline():
-    @timed_action_methods()
-    class TimedPipeline(Pipeline):
+def test_safety_and_cleanup_after_failure():
+    class Empty(Pipeline):
         def run(self, datapoint):
-            self.value_ = datapoint
             return self
 
-    assert TimedPipeline().safe_run(2).perf_["runtime_s"] >= 0
+    original = Empty.run
+    with (
+        config_context(runtime_safety_checks=True),
+        pytest.raises(ValueError, match="did not set any results"),
+        time_action_methods(Empty) as calls,
+    ):
+        Empty().safe_run(1)
+    assert [(r["method_name"], r["success"]) for r in calls] == [("run", True), ("safe_run", False)]
+    assert Empty.run is original
+    assert "safe_run" not in vars(Empty)
+
+
+def test_invalid_class():
+    original = Detector.detect
+    with pytest.raises(TypeError, match="Algorithm"), time_action_methods(Detector, object):
+        pass
+    assert Detector.detect is original
 
 
 def _worker():
-    obj = MultiDetector()
-    return os.getpid(), hasattr(obj.detect(1), "perf_"), hasattr(MultiDetector().predict(2), "perf_")
+    return os.getpid(), MultiDetector().detect(1).predict(2).value_
 
 
-@pytest.mark.parametrize("parallel", [joblib.Parallel, Parallel])
-@pytest.mark.parametrize("restore", [True, False])
-def test_runtime_timing_in_reused_workers(parallel, restore):
-    with parallel(n_jobs=2, backend="loky") as pool:
-        try:
-            timed_action_methods(restore_in_parallel_process=restore)(MultiDetector)
-            results = pool(delayed(_worker)() for _ in range(8))
-            assert all(pid != os.getpid() and a == b == restore for pid, a, b in results)
-        finally:
-            remove_action_timing(MultiDetector)
-        after = pool(delayed(_worker)() for _ in range(8))
-        assert {pid for pid, *_ in after} & {pid for pid, *_ in results}
-        assert all(not a and not b for _, a, b in after)
-
-
-def test_explicitly_timed_subclass_retains_timing_when_parent_timing_removed():
-    try:
-        timed_action_methods(Detector)
-        timed_action_methods(MultiDetector)
-        remove_action_timing(Detector)
-        assert not hasattr(Detector().detect(1), "perf_")
-        assert MultiDetector().detect(1).perf_["runtime_s"] >= 0
-    finally:
-        remove_action_timing(MultiDetector)
-        remove_action_timing(Detector)
-    assert "detect" not in vars(MultiDetector)
+@pytest.mark.parametrize("backend", ["loky", "threading", "sequential"])
+def test_parallel(backend):
+    with Parallel(n_jobs=2, backend=backend) as pool:
+        with time_action_methods(MultiDetector) as calls:
+            results = pool(delayed(_worker)() for _ in range(6))
+        assert all(value == 2 for _, value in results)
+        assert [r["method_name"] for r in calls] == ["detect", "predict"] * 6
+        pool(delayed(_worker)() for _ in range(6))
+        assert len(calls) == 12
 
 
 def _nested_worker():
@@ -146,11 +113,63 @@ def _nested_worker():
 
 
 def test_nested_process_workers_forward_timing():
-    with Parallel(n_jobs=2, backend="loky") as pool:
-        try:
-            timed_action_methods(MultiDetector)
-            outer, (inner, detect, predict) = pool([delayed(_nested_worker)()])[0]
-            assert outer != inner and detect and predict
-        finally:
-            remove_action_timing(MultiDetector)
-        assert all(not a and not b for _, a, b in pool(delayed(_worker)() for _ in range(4)))
+    with time_action_methods(MultiDetector) as calls:
+        outer, (inner, value) = Parallel(n_jobs=2)([delayed(_nested_worker)()])[0]
+    assert outer != inner and value == 2
+    assert [r["method_name"] for r in calls] == ["detect", "predict"]
+
+
+def test_context_per_iteration():
+    with time_action_methods(Detector) as calls:
+        Detector().detect(0)
+        with warning_error_context("experiment"), warning_error_context("loop", context_provider=lambda: {"i": i}):
+            for i in range(2):
+                Detector().detect(i)
+    assert [r["context"] for r in calls] == ["", "experiment > loop: i=0", "experiment > loop: i=1"]
+
+
+def test_worker_context():
+    with time_action_methods(MultiDetector) as calls, warning_error_context("fold", {"i": 3}):
+        Parallel(n_jobs=2)([delayed(_worker)()])
+    assert [r["context"] for r in calls] == ["fold: i=3"] * 2
+
+
+def test_outer_scope_does_not_collect_subclass_only_actions():
+    with time_action_methods(Detector) as outer, time_action_methods(MultiDetector) as inner:
+        MultiDetector().detect(1).predict(2)
+    assert [r["method_name"] for r in outer] == ["detect"]
+    assert [r["method_name"] for r in inner] == ["detect", "predict"]
+
+
+def test_cache_hits_are_timed_separately():
+    from tpcp.caching import global_ram_cache, remove_ram_cache
+
+    with pytest.warns(UserWarning, match="Global caching"):
+        global_ram_cache(restore_in_parallel_process=False)(Detector)
+    try:
+        cached = Detector.detect
+        with time_action_methods(Detector) as calls:
+            for i in range(2):
+                with warning_error_context("trial", {"i": i}):
+                    assert get_results(Detector().detect(1)) == {"value_": 1}
+        assert Detector.detect is cached
+        assert [r["context"] for r in calls] == ["trial: i=0", "trial: i=1"]
+    finally:
+        remove_ram_cache(Detector)
+
+
+def test_local_algorithm_returned_from_worker():
+    class Local(Algorithm):
+        _action_methods = "run"
+
+        def run(self):
+            self.value_ = 1
+            return self
+
+    original = Local.run
+    with time_action_methods(Local) as calls:
+        (result,) = Parallel(n_jobs=2)([delayed(lambda: Local().run())()])
+        result.run()
+    assert Local.run is original
+    assert len(calls) == 2
+    assert get_results(result) == {"value_": 1}
