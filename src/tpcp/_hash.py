@@ -224,9 +224,7 @@ class NoMemoizeHasher(Hasher):
                 obj = ("F", obj.__qualname__, get_func_code(obj), vars(obj))
 
             if isinstance(obj, type):
-                class_state = {
-                    name: value for name, value in vars(obj).items() if name not in _EXCLUDED_CLASS_HASH_ATTRS
-                }
+                class_state = _class_hash_state(obj)
                 obj = ("C", obj.__qualname__, obj.__bases__, class_state)
 
             super().save(obj)
@@ -305,6 +303,24 @@ def _pickle_fallback(val: Any, hasher: Any, coerce_mmap: bool, lib: _LibTypes) -
     fb.hash(val, return_digest=False)
 
 
+def _class_hash_state(cls: type) -> dict[str, Any]:
+    # Timing is temporary. Hash the original class dictionary, including only
+    # actions defined on this class, so inherited wrappers do not affect its hash.
+    from tpcp._timing import _is_timer
+
+    state = {}
+    for name, value in vars(cls).items():
+        if name in _EXCLUDED_CLASS_HASH_ATTRS:
+            continue
+        if isinstance(value, types.FunctionType) and _is_timer(value):
+            if vars(value)["__tpcp_inherited__"]:
+                continue
+            state[name] = vars(value)["__wrapped__"]
+            continue
+        state[name] = value
+    return state
+
+
 def _hash_class(cls: type, hasher: Any, update: Any, active: set[int], coerce_mmap: bool, lib: _LibTypes) -> None:
     mod_name = cls.__module__
     qualname = cls.__qualname__
@@ -326,7 +342,7 @@ def _hash_class(cls: type, hasher: Any, update: Any, active: set[int], coerce_mm
         raise ValueError(_SELF_REF_ERROR)
     active.add(cls_id)
     try:
-        class_state = {name: value for name, value in vars(cls).items() if name not in _EXCLUDED_CLASS_HASH_ATTRS}
+        class_state = _class_hash_state(cls)
         update(b"LC")
         _hash_str(qualname, update)
         _hash_obj(cls.__bases__, hasher, update, active, coerce_mmap, lib)

@@ -224,3 +224,27 @@ def test_nested_base_scope_does_not_change_subclass_call_count():
         Child().detect(3)
     assert [r["class_name"] for r in outer] == ["Child"] * 3
     assert [r["class_name"] for r in inner] == ["Child"] * 2
+
+
+def test_timing_inherited_actions_preserves_local_pipeline_hash():
+    from tpcp.misc import custom_hash
+
+    class Inner(Pipeline):
+        def run(self, datapoint):
+            self.value_ = datapoint
+            return self
+
+    class Outer(Pipeline):
+        def __init__(self, inner):
+            self.inner = inner
+
+        def run(self, datapoint):
+            self.value_ = self.inner.clone().safe_run(datapoint).value_
+            return self
+
+    inner = Inner()
+    before = custom_hash(inner)
+    with config_context(runtime_safety_checks=True), time_action_methods(Inner) as calls:
+        assert custom_hash(inner) == before
+        assert Outer(inner).safe_run(4).value_ == 4
+    assert [r["method_name"] for r in calls] == ["run", "safe_run"]
